@@ -79,6 +79,14 @@ from .microduck_roulade_env_cfg import (
     MicroduckRouladeRlCfg,
 )
 from .backlash import make_backlash_variant
+from .qmini_velocity_env_cfg import QMiniRlCfg, make_qmini_velocity_env_cfg
+
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Flat-QMini",
+    env_cfg=make_qmini_velocity_env_cfg(),
+    play_env_cfg=make_qmini_velocity_env_cfg(play=True),
+    rl_cfg=QMiniRlCfg,
+)
 
 # Standard velocity task
 register_mjlab_task(

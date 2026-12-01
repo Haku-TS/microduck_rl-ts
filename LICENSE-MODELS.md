@@ -29,3 +29,11 @@ converted meshes):
 - license your adaptation under CC BY-NC-SA 4.0
 
 This is a summary only. The legal code linked above is what applies.
+
+## QMini assets
+
+The source URDF and STL meshes under `src/mjlab_microduck/robot/qmini/`
+come from the [RoboTamer4QminiTS repository](https://github.com/Haku-TS/RoboTamer4QminiTS/tree/a826b4c7edbaa56d0a9319457f7e9194cd00f4d9/assets/q1).
+The accompanying `qmini/LICENSE` contains the upstream MIT notice. The
+adapted `robot.xml` adds a floating base, named foot sites, and flat sole
+collision proxies for MuJoCo.
