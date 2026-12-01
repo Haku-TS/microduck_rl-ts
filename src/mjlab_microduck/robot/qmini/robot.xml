@@ -3,54 +3,61 @@
   <compiler angle="radian" meshdir="meshes/"/>
 
   <asset>
-    <mesh name="base_link" file="base_link.STL"/>
+    <material name="qmini_white" rgba="0.9 0.9 0.9 1" specular="0.1" shininess="0.1"/>
+    <material name="qmini_black" rgba="0.09 0.09 0.09 1" specular="0.25" shininess="0.2"/>
+    <mesh name="base_link_white" file="base_link_white.stl"/>
+    <mesh name="base_link_black" file="base_link_black.stl"/>
     <mesh name="hip_yaw_l" file="hip_yaw_l.STL"/>
     <mesh name="hip_roll_l" file="hip_roll_l.STL"/>
     <mesh name="hip_pitch_l" file="hip_pitch_l.STL"/>
     <mesh name="knee_pitch_l" file="knee_pitch_l.STL"/>
-    <mesh name="ankle_pitch_l" file="ankle_pitch_l.STL"/>
+    <mesh name="ankle_pitch_l_white" file="ankle_pitch_l_white.stl"/>
+    <mesh name="ankle_pitch_l_black" file="ankle_pitch_l_black.stl"/>
     <mesh name="hip_yaw_r" file="hip_yaw_r.STL"/>
     <mesh name="hip_roll_r" file="hip_roll_r.STL"/>
     <mesh name="hip_pitch_r" file="hip_pitch_r.STL"/>
     <mesh name="knee_pitch_r" file="knee_pitch_r.STL"/>
-    <mesh name="ankle_pitch_r" file="ankle_pitch_r.STL"/>
+    <mesh name="ankle_pitch_r_white" file="ankle_pitch_r_white.stl"/>
+    <mesh name="ankle_pitch_r_black" file="ankle_pitch_r_black.stl"/>
   </asset>
 
   <worldbody>
     <body name="base_link">
       <inertial pos="0.02 5.6e-05 -0.041502" quat="-0.00257562 0.606157 -0.00175674 0.795339" mass="4.7754" diaginertia="0.0508682 0.04973 0.0248209"/>
       <joint name="root" type="free"/>
-      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.5 0.5 0.93 1" mesh="base_link"/>
+      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="base_link_white"/>
+      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="base_link_black"/>
       <body name="imu_in_torso" pos="0.033 0 0.015">
-        <geom size="0.025 0.03 0.01" type="box" contype="0" conaffinity="0" group="1" density="0" rgba="1 0.6 0.6 1"/>
+        <geom size="0.025 0.03 0.01" type="box" contype="0" conaffinity="0" group="1" density="0" material="qmini_black"/>
       </body>
       <body name="hip_yaw_l" pos="0 0.055 0" quat="0.980067 0 0 0.198669">
         <inertial pos="0.001558 0.000796 -0.10656" quat="0.999887 0.0135308 -0.0063304 0.00138268" mass="0.73407" diaginertia="0.00109609 0.000691105 0.000543803"/>
         <joint name="hip_yaw_l" pos="0 0 0" axis="0 0 -1" range="-0.1 0.7" actuatorfrcrange="-20 20" damping="1" frictionloss="0.01"/>
-        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_yaw_l"/>
-        <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_yaw_l"/>
+        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="hip_yaw_l"/>
+        <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_yaw_l"/>
         <body name="hip_roll_l" pos="0 0.054 -0.1073">
           <inertial pos="0.028723 -0.018625 1.5e-05" quat="0.704582 0.704582 0.0597045 0.0597045" mass="0.072409" diaginertia="0.000150731 0.000112 5.42688e-05"/>
           <joint name="hip_roll_l" pos="0 0 0" axis="1 0 0" range="-0.3 0.6" actuatorfrcrange="-60 60" damping="1" frictionloss="0.07"/>
-          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_roll_l"/>
-          <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_roll_l"/>
+          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="hip_roll_l"/>
+          <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_roll_l"/>
           <body name="hip_pitch_l" pos="0.0165 0.028 0" quat="0.731689 0 0.681639 0">
             <inertial pos="-0.040715 0.019181 -0.04067" quat="0.652202 0.271221 0.271606 0.653683" mass="1.4071" diaginertia="0.00653101 0.00572153 0.00111546"/>
             <joint name="hip_pitch_l" pos="0 0 0" axis="0 1 0" range="-2.1 0" actuatorfrcrange="-20 20" damping="0.4" frictionloss="0.03"/>
-            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_pitch_l"/>
-            <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_pitch_l"/>
+            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="hip_pitch_l"/>
+            <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_pitch_l"/>
             <body name="knee_pitch_l" pos="-0.081317 -0.0003 -0.081317" quat="0.865324 0 0.501213 0">
               <inertial pos="0.048081 0.002331 -0.13228" quat="0.692133 -0.102953 -0.142857 0.69996" mass="0.76749" diaginertia="0.0018563 0.00143577 0.000554927"/>
               <joint name="knee_pitch_l" pos="0 0 0" axis="0 -1 0" range="0 2.1" actuatorfrcrange="-20 20" damping="1" frictionloss="0.01"/>
-              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="knee_pitch_l"/>
-              <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="knee_pitch_l"/>
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="knee_pitch_l"/>
+              <geom group="3" type="mesh" rgba="0 0 0 0" mesh="knee_pitch_l"/>
               <body name="ankle_pitch_l" pos="0.053013 0.0228 -0.14565" quat="0.819648 0 0.572867 0">
                 <inertial pos="0.013735 -0.006344 -0.045775" quat="0.562412 0.442553 0.553176 0.426422" mass="0.2038" diaginertia="0.000663378 0.000494908 0.000224714"/>
                 <joint name="ankle_pitch_l" pos="0 0 0" axis="0 1 0" range="-2.5 0" actuatorfrcrange="-20 20" damping="0.8" frictionloss="0.01"/>
-                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.5 0.5 0.93 1" mesh="ankle_pitch_l"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="ankle_pitch_l_white"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="ankle_pitch_l_black"/>
                 <!-- Flat sole proxy sized from the bottom of the original ankle mesh. -->
-                <geom name="foot_collision_l" type="box" group="3" pos="0.002 -0.012 -0.0845" size="0.055 0.016 0.01"/>
-                <site pos="0.002 -0.012 -0.0945" name="foot_l" size="0.01"/>
+                <geom name="foot_collision_l" type="box" group="3" rgba="0 0 0 0" pos="0.002 -0.012 -0.0845" size="0.055 0.016 0.01"/>
+                <site pos="0.002 -0.012 -0.0945" name="foot_l" size="0.01" rgba="0 0 0 0"/>
               </body>
             </body>
           </body>
@@ -59,29 +66,30 @@
       <body name="hip_yaw_r" pos="0 -0.055 0" quat="0.980067 0 0 -0.198669">
         <inertial pos="0.001558 -0.000796 -0.10656" quat="0.999887 -0.0135308 -0.0063304 -0.00138268" mass="0.73407" diaginertia="0.00109609 0.000691105 0.000543803"/>
         <joint name="hip_yaw_r" pos="0 0 0" axis="0 0 -1" range="-0.7 0.1" actuatorfrcrange="-20 20" damping="1" frictionloss="0.01"/>
-        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_yaw_r"/>
-        <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_yaw_r"/>
+        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="hip_yaw_r"/>
+        <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_yaw_r"/>
         <body name="hip_roll_r" pos="0 -0.054 -0.1073">
           <inertial pos="0.028723 0.018625 1.5e-05" quat="0.704582 0.704582 -0.0597045 -0.0597045" mass="0.072409" diaginertia="0.000150731 0.000112 5.42688e-05"/>
           <joint name="hip_roll_r" pos="0 0 0" axis="1 0 0" range="-0.6 0.3" actuatorfrcrange="-60 60" damping="1" frictionloss="0.07"/>
-          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_roll_r"/>
-          <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_roll_r"/>
+          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="hip_roll_r"/>
+          <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_roll_r"/>
           <body name="hip_pitch_r" pos="0.0165 -0.028 0" quat="0.731689 0 0.681639 0">
             <inertial pos="-0.040715 -0.019181 -0.04067" quat="0.653683 0.271606 0.271221 0.652202" mass="1.4071" diaginertia="0.00653101 0.00572153 0.00111546"/>
             <joint name="hip_pitch_r" pos="0 0 0" axis="0 -1 0" range="0 2.1" actuatorfrcrange="-20 20" damping="0.4" frictionloss="0.03"/>
-            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="hip_pitch_r"/>
-            <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="hip_pitch_r"/>
+            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="hip_pitch_r"/>
+            <geom group="3" type="mesh" rgba="0 0 0 0" mesh="hip_pitch_r"/>
             <body name="knee_pitch_r" pos="-0.081317 0.0003 -0.081317" quat="0.865324 0 0.501213 0">
               <inertial pos="0.048081 -0.002331 -0.13228" quat="0.69996 -0.142857 -0.102953 0.692133" mass="0.76749" diaginertia="0.0018563 0.00143577 0.000554927"/>
               <joint name="knee_pitch_r" pos="0 0 0" axis="0 1 0" range="-2.1 0" actuatorfrcrange="-20 20" damping="1" frictionloss="0.01"/>
-              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 1 1" mesh="knee_pitch_r"/>
-              <geom group="3" type="mesh" rgba="0.7 0.7 1 1" mesh="knee_pitch_r"/>
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="knee_pitch_r"/>
+              <geom group="3" type="mesh" rgba="0 0 0 0" mesh="knee_pitch_r"/>
               <body name="ankle_pitch_r" pos="0.053013 -0.0228 -0.14565" quat="0.819648 0 0.572867 0">
                 <inertial pos="0.013735 0.006344 -0.045775" quat="0.426422 0.553176 0.442553 0.562412" mass="0.2038" diaginertia="0.000663378 0.000494908 0.000224714"/>
                 <joint name="ankle_pitch_r" pos="0 0 0" axis="0 -1 0" range="0 2.5" actuatorfrcrange="-20 20" damping="0.8" frictionloss="0.01"/>
-                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.5 0.5 0.93 1" mesh="ankle_pitch_r"/>
-                <geom name="foot_collision_r" type="box" group="3" pos="0.002 0.012 -0.0845" size="0.055 0.016 0.01"/>
-                <site pos="0.002 0.012 -0.0945" name="foot_r" size="0.01"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="ankle_pitch_r_white"/>
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="ankle_pitch_r_black"/>
+                <geom name="foot_collision_r" type="box" group="3" rgba="0 0 0 0" pos="0.002 0.012 -0.0845" size="0.055 0.016 0.01"/>
+                <site pos="0.002 0.012 -0.0945" name="foot_r" size="0.01" rgba="0 0 0 0"/>
               </body>
             </body>
           </body>
