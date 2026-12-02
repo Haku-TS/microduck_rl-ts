@@ -31,7 +31,14 @@ def test_qmini_uses_default_runner_and_flat_velocity_config():
     assert train.scene.terrain.terrain_type == "plane"
     assert train.sim.mujoco.timestep * train.decimation == 0.02
     assert train.rewards["track_linear_velocity"].weight > 0
+    assert train.rewards["track_angular_velocity"].weight > 0
+    assert train.rewards["height"].params["target_height"] == 0.43
+    assert train.rewards["air_time"].weight > 0
+    assert train.rewards["supported_swing_clearance"].weight > 0
+    assert train.rewards["foot_swing_height"].params["target_height"] == 0.05
     assert train.rewards["action_rate_l2"].weight < 0
+    for term in ("tilt", "action_acceleration", "joint_velocity", "soft_landing"):
+        assert train.rewards[term].weight < 0
     assert train.observations["actor"].enable_corruption
     assert not play.observations["actor"].enable_corruption
     assert "push_robot" in train.events and "push_robot" not in play.events

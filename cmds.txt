@@ -1,0 +1,8 @@
+
+uv run play Mjlab-Velocity-Flat-MicroDuck \
+  --checkpoint-file logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_6000.pt
+
+
+uv run scripts/play_dual_walk.py   --microduck-onnx logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_6000.onnx   --qmini-onnx logs/rsl_rl/qmini_velocity/2026-12-01_17-43-10_birl_swing/model_75.onnx
+
+

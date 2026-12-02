@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from mjlab.envs import ManagerBasedRlEnvCfg, mdp
-from mjlab.managers import SceneEntityCfg, TerminationTermCfg
+from mjlab.managers import RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, ObjRef, RingPatternCfg
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
 
@@ -16,6 +16,11 @@ from mjlab_microduck.robot.qmini_constants import (
 
 from . import mdp as microduck_mdp
 from .microduck_velocity_env_cfg import MicroduckRlCfg
+
+
+# Measured on flat ground after settling at the QMini reference joint targets.
+STAND_HEIGHT = 0.43
+SWING_HEIGHT = 0.05
 
 
 def make_qmini_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
@@ -79,14 +84,46 @@ def make_qmini_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "robot", geom_names=QMINI_FOOT_GEOMS
     )
     cfg.events["foot_friction"].params["ranges"] = (0.2, 1.5)
-    cfg.rewards["upright"].params["asset_cfg"] = base
-    cfg.rewards["pose"].params.update(
+    # BIRL-inspired weights and targets using mjlab's velocity and contact terms.
+    # With position targets we use measured foot air time in place of gait phase.
+    rewards = cfg.rewards
+    rewards["track_linear_velocity"].weight = 2.3
+    rewards["track_angular_velocity"].weight = 2.5
+    rewards["upright"].weight = 1.5
+    rewards["upright"].params.update(asset_cfg=base, std=0.3)
+    rewards["height"] = RewardTermCfg(
+        func=microduck_mdp.height_target_gaussian,
+        weight=1.0,
+        params={"target_height": STAND_HEIGHT, "std": 70**-0.5},
+    )
+    rewards["tilt"] = RewardTermCfg(func=mdp.flat_orientation_l2, weight=-2.5)
+    rewards["pose"].weight = 0.45
+    rewards["pose"].params.update(
         std_standing={".*": 0.15}, std_walking={".*": 0.4}, std_running={".*": 0.4}
     )
+    rewards["air_time"].func = microduck_mdp.feet_air_time_upright
+    rewards["air_time"].weight = 0.25
+    rewards["air_time"].params.update(
+        threshold_min=0.08, threshold_max=0.35, command_threshold=0.12
+    )
+    rewards["supported_swing_clearance"] = RewardTermCfg(
+        func=microduck_mdp.biped_swing_clearance,
+        weight=1.7,
+        params={
+            "sensor_name": "feet_ground_contact",
+            "height_sensor_name": "foot_height_scan",
+            "target_height": SWING_HEIGHT,
+        },
+    )
     for name in ("foot_clearance", "foot_slip"):
-        cfg.rewards[name].params["asset_cfg"] = feet
+        rewards[name].params["asset_cfg"] = feet
     for name in ("foot_clearance", "foot_swing_height"):
-        cfg.rewards[name].params["target_height"] = 0.06
+        rewards[name].params["target_height"] = SWING_HEIGHT
+    rewards["foot_slip"].weight = -0.5
+    rewards["soft_landing"].weight = -0.001
+    rewards["action_rate_l2"].weight = -0.025
+    rewards["action_acceleration"] = RewardTermCfg(func=mdp.action_acc_l2, weight=-0.01)
+    rewards["joint_velocity"] = RewardTermCfg(func=mdp.joint_vel_l2, weight=-0.0012)
 
     cfg.episode_length_s = 10.0
     cfg.sim.mujoco.timestep = 0.001

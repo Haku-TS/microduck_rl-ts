@@ -588,6 +588,32 @@ def feet_air_time_upright(
     return reward * upright
 
 
+def biped_swing_clearance(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    height_sensor_name: str,
+    target_height: float,
+    command_name: str = "twist",
+    command_threshold: float = 0.12,
+    max_swing_time: float = 0.35,
+) -> torch.Tensor:
+    """Reward a brief lifted swing foot while its opposite foot supports the base."""
+    contact = env.scene[sensor_name].data
+    assert contact.found is not None and contact.force is not None
+    assert contact.current_air_time is not None
+    supporting = contact.found.bool() & (contact.force.norm(dim=-1) >= 10.0)
+    swing_time = contact.current_air_time
+    swinging = (swing_time > 0.0) & (swing_time < max_swing_time)
+    single_support = swinging & supporting.flip(dims=(1,))
+
+    height = foot_height_safe(env, height_sensor_name)
+    clearance = (height / target_height).clamp(0.0, 1.0)
+    command = env.command_manager.get_command(command_name)
+    moving = command[:, :2].norm(dim=-1) + command[:, 2].abs() > command_threshold
+    upright = env.scene["robot"].data.projected_gravity_b[:, 2] < -0.75
+    return (clearance * single_support).sum(dim=1) * moving * upright
+
+
 def upright_progress(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
