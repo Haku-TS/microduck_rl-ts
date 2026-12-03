@@ -58,8 +58,11 @@ class SdkWalkingPolicy:
         self.frequency = np.full(2, 0.5)
         self.history = deque(maxlen=3)
 
-    def reset(self) -> None:
-        self.target[:] = self.reference
+    def reset(self, target: torch.Tensor | None = None) -> None:
+        self.target[:] = (
+            self.reference if target is None else
+            target[0].detach().cpu().numpy()[np.argsort(self.action_order)]
+        )
         self.phase.fill(0.0)
         self.frequency.fill(0.5)
         self.history.clear()

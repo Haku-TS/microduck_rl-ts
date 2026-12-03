@@ -12,18 +12,27 @@ uv run scripts/play_dual_walk.py \
   --qmini-onnx logs/rsl_rl/qmini_velocity/2026-12-01_17-43-10_birl_swing/model_75.onnx \
   --viewer native
 
-# 3. QMini 使用原 SDK 的 ONNX 平地走路
-uv run scripts/play_qmini_sdk_onnx.py --vx 0.25
+# QMini 第 3–5 条在 MuJoCo 中复现原 RoboTamer SDK 的控制流程。
+# 三个模型共用 129→12 ONNX 接口和 15 ms 控制周期，只更换 --model。
+# 实机使用原 RoboTamerSdk4Qmini。其 C++ 程序从工作目录读取 policy.onnx，
+# 因此在 SDK 的 bin 目录用 policy.onnx 文件名放入所选模型即可，SDK 源码无需修改。
+# 原 SDK 的 run_interface 连接硬件，当前仓库的 MuJoCo 脚本负责仿真试跑。
 
-# 4. QMini SDK 兼容转头（左上，抬头约 30°）
+# 3. QMini 平地走路（原 SDK 走路模型）
 uv run scripts/play_qmini_sdk_onnx.py \
-  --model policies/qmini_sdk_look.onnx --vx 0.5 --yaw-rate 1.0
+  --model policies/qmini_sdk_org_walk.onnx --vx 0.25
 
-# 5. QMini SDK 兼容侧摆（左腿一次，右腿用 --yaw-rate -0.7）
+# 4. QMini 转头（原单帧模型加 ONNX 适配层，左上，俯仰限幅 ±25°）
 uv run scripts/play_qmini_sdk_onnx.py \
-  --model policies/qmini_sdk_swing.onnx --vx 0 --yaw-rate 0.7
+  --model policies/qmini_sdk_look_adapted.onnx --vx 0.5 --yaw-rate 1.0
 
-# 6. QMini 键盘总控（在启动命令的终端按键，无需回车）
+# 5. QMini 侧摆（原单帧模型加 ONNX 适配层，左腿一次，右腿用 --yaw-rate -0.7）
+# 保持指令约 5.5 秒，回中后可再次触发。
+uv run scripts/play_qmini_sdk_onnx.py \
+  --model policies/qmini_sdk_swing_adapted.onnx --vx 0 --yaw-rate 0.7
+
+# 6. QMini 键盘总控（三种模式共用第 3–5 条的 SDK ONNX 控制流程）
+# 在启动命令的终端按键，无需回车。
 # 1 走路：W/S 前进/后退，A/D 左转/右转，X 停走
 # 2 转头：W/S 抬头/低头，A/D 左看/右看，可组合，X 回正
 # 3 侧摆：A 抬左腿，D 抬右腿，每次完成一个动作
@@ -31,4 +40,4 @@ uv run scripts/play_qmini_sdk_onnx.py \
 # 松键后停走或回正，侧摆自动落脚。
 # 切模式时先收住当前动作，再平滑过渡到下一模型的站姿。
 # Ctrl+C 退出。
-uv run scripts/play_qmini_keyboard.py
+uv run scripts/play_qmini_keyboard.py --sdk-gestures

@@ -26,6 +26,8 @@ LOOK_TASK = "Mjlab-Look-Diagonal-Flat-QMini"
 SWING_TASK = "Mjlab-SideSwing-Flat-QMini"
 LOOK_MODEL = ROOT / "logs/rsl_rl/qmini_look_diagonal/2026-12-02_pitch30_stable/model_imitation.pt"
 SWING_MODEL = ROOT / "logs/rsl_rl/qmini_side_swing/2026-12-02_higher_foot_nearer_stance/model_imitation.pt"
+SDK_LOOK_MODEL = ROOT / "policies/qmini_sdk_look_adapted.onnx"
+SDK_SWING_MODEL = ROOT / "policies/qmini_sdk_swing_adapted.onnx"
 MODE_NAMES = {"1": "走路", "2": "转头", "3": "侧摆"}
 CONTROL_KEYS = "123WASDX"
 INITIAL_KEY_TIMEOUT = 0.6
@@ -108,15 +110,24 @@ def terminal_input():
 
 
 class KeyboardPolicy:
-    def __init__(self, wrapper, walk_model: Path, look_model: Path, swing_model: Path, look_cfg, swing_cfg):
+    def __init__(self, wrapper, walk_model: Path, look_model: Path, swing_model: Path, look_cfg, swing_cfg,
+                 *, sdk_gestures: bool = False):
         self.wrapper = wrapper
         self.env = wrapper.unwrapped
         self.robot = self.env.scene["robot"]
         self.input_fd = None
         self.desktop_keys = None
+        self.sdk_gestures = sdk_gestures
         self.walk = SdkWalkingPolicy(self.env, walk_model)
-        self.look = self.load_actor(LOOK_TASK, look_model)
-        self.swing = self.load_actor(SWING_TASK, swing_model)
+        self.sdk = {"1": self.walk}
+        if sdk_gestures:
+            self.sdk.update({
+                "2": SdkWalkingPolicy(self.env, look_model),
+                "3": SdkWalkingPolicy(self.env, swing_model),
+            })
+        else:
+            self.look = self.load_actor(LOOK_TASK, look_model)
+            self.swing = self.load_actor(SWING_TASK, swing_model)
 
         action_names = self.env.action_manager.get_term("joint_pos").target_names
         action_ids = [self.robot.joint_names.index(name) for name in action_names]
@@ -132,6 +143,10 @@ class KeyboardPolicy:
             "2": look_cfg.scene.entities["robot"].init_state.pos[2],
             "3": swing_cfg.scene.entities["robot"].init_state.pos[2],
         }
+        if sdk_gestures:
+            for mode in self.sdk:
+                self.joint_stances[mode] = walk_joints
+                self.root_heights[mode] = self.root_heights["1"]
         self.look_scale = look_cfg.actions["joint_pos"].scale
         self.swing_scale = swing_cfg.actions["joint_pos"].scale
         self.look_cfg = look_cfg.commands["twist"]
@@ -147,7 +162,8 @@ class KeyboardPolicy:
         return runner.get_inference_policy()
 
     def reset(self) -> None:
-        self.walk.reset()
+        for controller in self.sdk.values():
+            controller.reset()
         self.held_until = {}
         self.cancel_held = False
         self.look_command = np.zeros(2)
@@ -208,10 +224,14 @@ class KeyboardPolicy:
         if switching:
             idle = self.swing_time is None and not np.any(self.look_command)
             self.settle_time = self.settle_time + dt if idle else 0.0
-            if self.settle_time >= SETTLE_TIME and self.last_target is not None:
+            settle_duration = 1.5 if self.mode == "2" and self.mode in self.sdk else SETTLE_TIME
+            if self.settle_time >= settle_duration and self.last_target is not None:
                 self.handoff_from = self.last_target
                 self.handoff_time = 0.0
-                self.walk.reset()
+                if self.sdk_gestures:
+                    self.sdk[self.requested_mode].reset(self.last_target)
+                else:
+                    self.walk.reset()
                 self.set_mode(self.requested_mode)
                 switching = False
 
@@ -225,8 +245,9 @@ class KeyboardPolicy:
         target = self.action_for(obs, active_keys, allow_swing=not switching and not in_handoff)
         if in_handoff:
             self.handoff_time = min(self.handoff_time + dt, HANDOFF_TIME)
-            blend = self.handoff_time / HANDOFF_TIME
-            target = torch.lerp(self.handoff_from, target, blend * blend * (3.0 - 2.0 * blend))
+            if not self.sdk_gestures:
+                blend = self.handoff_time / HANDOFF_TIME
+                target = torch.lerp(self.handoff_from, target, blend * blend * (3.0 - 2.0 * blend))
         self.last_target = target
         return target
 
@@ -238,18 +259,22 @@ class KeyboardPolicy:
                 command[0] = 0.18
             return self.walk(command)
 
-        actor_obs = obs["actor"].clone()
         dt = self.env.step_dt
-        stance = self.robot.data.default_joint_pos[:, self.action_ids]
         if self.mode == "2":
+            if self.mode in self.sdk:
+                command = np.array([0.5 * ("W" in keys) - 0.3 * ("S" in keys),
+                                    float(("A" in keys) - ("D" in keys))])
+                return self.sdk[self.mode](command)
             limits = np.array([self.look_cfg.pitch_rate, self.look_cfg.rate]) * dt
             goal = np.array([
                 self.look_cfg.ranges[1][1] * (("W" in keys) - ("S" in keys)),
                 self.look_cfg.ranges[2][1] * (("A" in keys) - ("D" in keys)),
             ])
             self.look_command += np.clip(goal - self.look_command, -limits, limits)
+            actor_obs = obs["actor"].clone()
             actor_obs[0, -3:] = actor_obs.new_tensor([0.0, *self.look_command])
             obs["actor"] = actor_obs
+            stance = self.robot.data.default_joint_pos[:, self.action_ids]
             return stance + self.look_scale * self.look(obs)
 
         if allow_swing and self.swing_pending is not None:
@@ -257,22 +282,29 @@ class KeyboardPolicy:
             self.swing_pending = None
             self.swing_time = 0.0
             print(f"侧摆 · {'左腿' if self.swing_side < 0 else '右腿'}", flush=True)
-        phase = 0.0 if self.swing_time is not None else 1.0
+        active = self.swing_time is not None
+        phase = 0.0 if active else 1.0
         if self.swing_time is not None:
             phase = min(1.0, max(0.0, (self.swing_time - self.swing_cfg.settle_time) / self.swing_cfg.swing_duration))
             self.swing_time += dt
-            if self.swing_time >= self.swing_cfg.resampling_time_range[1]:
+            duration = self.swing_cfg.resampling_time_range[1] + (dt if self.mode in self.sdk else 0)
+            if self.swing_time >= duration:
                 self.swing_time = None
+        if self.mode in self.sdk:
+            return self.sdk[self.mode](np.array([0.0, -0.7 * self.swing_side if active else 0.0]))
+        actor_obs = obs["actor"].clone()
         actor_obs[0, -3:] = actor_obs.new_tensor([self.swing_side, phase, 0.0])
         obs["actor"] = actor_obs
+        stance = self.robot.data.default_joint_pos[:, self.action_ids]
         return stance + self.swing_scale * self.swing(obs)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--walk-model", type=Path, default=WALK_MODEL)
-    parser.add_argument("--look-model", type=Path, default=LOOK_MODEL)
-    parser.add_argument("--swing-model", type=Path, default=SWING_MODEL)
+    parser.add_argument("--sdk-gestures", action="store_true", help="Use SDK ONNX policies for all modes.")
+    parser.add_argument("--look-model", type=Path)
+    parser.add_argument("--swing-model", type=Path)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     if not sys.stdin.isatty():
@@ -295,7 +327,10 @@ def main():
     env = ManagerBasedRlEnv(cfg, device=args.device)
     wrapper = RslRlVecEnvWrapper(env)
     try:
-        policy = KeyboardPolicy(wrapper, args.walk_model, args.look_model, args.swing_model, look_cfg, swing_cfg)
+        look_model = args.look_model or (SDK_LOOK_MODEL if args.sdk_gestures else LOOK_MODEL)
+        swing_model = args.swing_model or (SDK_SWING_MODEL if args.sdk_gestures else SWING_MODEL)
+        policy = KeyboardPolicy(wrapper, args.walk_model, look_model, swing_model, look_cfg, swing_cfg,
+                                sdk_gestures=args.sdk_gestures)
         print("在终端按键，无需回车。Ctrl+C 退出。", flush=True)
         print("1 走路 · W/S 前后、A/D 转向。2 转头 · WASD。3 侧摆 · A 左腿、D 右腿。X 停走或回正", flush=True)
         policy.desktop_keys = DesktopKeys()
