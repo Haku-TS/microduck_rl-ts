@@ -1,8 +1,34 @@
+# 在项目根目录运行以下命令。
 
+# 1. Microduck 平地走路
 uv run play Mjlab-Velocity-Flat-MicroDuck \
-  --checkpoint-file logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_6000.pt
+  --checkpoint-file logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_49750.pt \
+  --num-envs 1 \
+  --viewer native
 
+# 2. Microduck 和 QMini 同场走动与碰撞
+uv run scripts/play_dual_walk.py \
+  --microduck-onnx logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_6000.onnx \
+  --qmini-onnx logs/rsl_rl/qmini_velocity/2026-12-01_17-43-10_birl_swing/model_75.onnx \
+  --viewer native
 
-uv run scripts/play_dual_walk.py   --microduck-onnx logs/rsl_rl/velocity/2026-12-01_13-40-24_velocity/model_6000.onnx   --qmini-onnx logs/rsl_rl/qmini_velocity/2026-12-01_17-43-10_birl_swing/model_75.onnx
+# 3. QMini 使用原 SDK 的 ONNX 平地走路
+uv run scripts/play_qmini_sdk_onnx.py --vx 0.25
 
+# 4. QMini SDK 兼容转头（左上，抬头约 30°）
+uv run scripts/play_qmini_sdk_onnx.py \
+  --model policies/qmini_sdk_look.onnx --vx 0.5 --yaw-rate 1.0
 
+# 5. QMini SDK 兼容侧摆（左腿一次，右腿用 --yaw-rate -0.7）
+uv run scripts/play_qmini_sdk_onnx.py \
+  --model policies/qmini_sdk_swing.onnx --vx 0 --yaw-rate 0.7
+
+# 6. QMini 键盘总控（在启动命令的终端按键，无需回车）
+# 1 走路：W/S 前进/后退，A/D 左转/右转，X 停走
+# 2 转头：W/S 抬头/低头，A/D 左看/右看，可组合，X 回正
+# 3 侧摆：A 抬左腿，D 抬右腿，每次完成一个动作
+# 可同时按 W+A 走左前弧线或看左上。方向键也可组合。
+# 松键后停走或回正，侧摆自动落脚。
+# 切模式时先收住当前动作，再平滑过渡到下一模型的站姿。
+# Ctrl+C 退出。
+uv run scripts/play_qmini_keyboard.py

@@ -1,0 +1,161 @@
+"""Play the RoboTamer SDK QMini walking policy in flat-ground MuJoCo."""
+
+import argparse
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+import torch
+from scipy.spatial.transform import Rotation
+
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.rl import RslRlVecEnvWrapper
+from mjlab.viewer import NativeMujocoViewer
+from mjlab_microduck.tasks.qmini_velocity_env_cfg import make_qmini_velocity_env_cfg
+
+ROOT = Path(__file__).resolve().parents[1]
+WALK_MODEL = ROOT / "policies/qmini_sdk_org_walk.onnx"
+CONTROL_DT = 0.015
+JOINT_NAMES = tuple(
+    f"{joint}_{leg}"
+    for leg in ("l", "r")
+    for joint in ("hip_yaw", "hip_roll", "hip_pitch", "knee_pitch", "ankle_pitch")
+)
+REFERENCE = np.array([0.4, -0.1, -1.5, 1.0, -1.3, -0.4, 0.1, 1.5, -1.0, 1.3])
+ACTION_LOW = np.array([0.5] * 2 + [-15.0] * 10)
+ACTION_HIGH = np.array([3.5] * 2 + [15.0] * 10)
+
+
+class SdkWalkingPolicy:
+    """Translate SDK observations and incremental ONNX outputs to joint targets."""
+
+    def __init__(self, env, model_path: Path, reference: np.ndarray = REFERENCE):
+        self.env = env
+        self.robot = env.scene["robot"]
+        self.reference = reference.copy()
+        self.joint_ids = [self.robot.joint_names.index(name) for name in JOINT_NAMES]
+        action_names = env.action_manager.get_term("joint_pos").target_names
+        self.action_order = [JOINT_NAMES.index(name) for name in action_names]
+        self.lower, self.upper = self.robot.data.default_joint_pos_limits[0, self.joint_ids].cpu().numpy().T
+        if np.any(reference < self.lower) or np.any(reference > self.upper):
+            raise ValueError("--ref-joint-act must be within the model joint limits")
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        self.session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
+        policy_input = self.session.get_inputs()[0]
+        policy_output = self.session.get_outputs()[0]
+        if policy_input.shape[-1] != 129 or policy_output.shape[-1] != 12:
+            raise ValueError(
+                f"Expected SDK policy dimensions 129 → 12, got {policy_input.shape} → {policy_output.shape}"
+            )
+        self.input_name = policy_input.name
+        self.output_name = policy_output.name
+        self.target = self.reference.copy()
+        self.phase = np.zeros(2)
+        self.frequency = np.full(2, 0.5)
+        self.history = deque(maxlen=3)
+
+    def reset(self) -> None:
+        self.target[:] = self.reference
+        self.phase.fill(0.0)
+        self.frequency.fill(0.5)
+        self.history.clear()
+
+    def __call__(self, command: np.ndarray) -> torch.Tensor:
+        data = self.robot.data
+        attitude = Rotation.from_quat(data.root_link_quat_w[0].cpu().numpy(), scalar_first=True)
+        qpos = data.joint_pos[0, self.joint_ids].cpu().numpy()
+        qvel = data.joint_vel[0, self.joint_ids].cpu().numpy()
+        angular_velocity = data.root_link_ang_vel_b[0].cpu().numpy()
+        walking = np.linalg.norm(command) >= 0.15
+        observation = np.concatenate((
+            command, attitude.as_euler("xyz")[:2], 0.5 * angular_velocity,
+            qpos - self.reference, 0.1 * qvel, self.target - qpos,
+            walking * np.sin(self.phase), walking * np.cos(self.phase),
+            walking * (0.3 * self.frequency - 1.0),
+        )).clip(-3.0, 3.0).astype(np.float32)
+        if not self.history:
+            self.history.extend([observation] * 3)
+        else:
+            self.history.append(observation)
+        stack = np.concatenate(self.history).reshape(1, 129)
+        output = self.session.run([self.output_name], {self.input_name: stack})[0].reshape(12)
+        action = ACTION_LOW + 0.5 * (output.clip(-1.0, 1.0) + 1.0) * (ACTION_HIGH - ACTION_LOW)
+        self.frequency[:] = action[:2]
+        self.phase[:] = (self.phase + 2 * np.pi * self.frequency * CONTROL_DT) % (2 * np.pi)
+        self.target[:] = np.clip(self.target + CONTROL_DT * action[2:], self.lower, self.upper)
+        targets = self.target[self.action_order]
+        return torch.as_tensor(targets, dtype=torch.float32, device=self.env.device).unsqueeze(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, default=WALK_MODEL)
+    parser.add_argument("--vx", type=float, default=0.25)
+    parser.add_argument("--yaw-rate", type=float, default=0.0)
+    parser.add_argument("--ref-joint-act", type=float, nargs=len(JOINT_NAMES), default=REFERENCE)
+    parser.add_argument("--headless-seconds", type=float)
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args()
+    if args.headless_seconds is not None and args.headless_seconds < CONTROL_DT:
+        parser.error("--headless-seconds must cover at least one control step")
+
+    reference = np.asarray(args.ref_joint_act, dtype=float)
+    if not np.isfinite(reference).all():
+        parser.error("--ref-joint-act must contain finite joint angles")
+    command = np.array([np.clip(args.vx, -0.3, 0.5), np.clip(args.yaw_rate, -1.0, 1.0)])
+
+    cfg = make_qmini_velocity_env_cfg(play=True)
+    cfg.scene.num_envs = 1
+    cfg.decimation = round(CONTROL_DT / cfg.sim.mujoco.timestep)
+    robot_cfg = cfg.scene.entities["robot"]
+    cfg.scene.entities["robot"] = replace(
+        robot_cfg,
+        init_state=replace(
+            robot_cfg.init_state,
+            joint_pos=dict(zip(JOINT_NAMES, reference.tolist(), strict=True)),
+        ),
+    )
+    # The SDK integrates joint targets before passing them to the simulator.
+    cfg.actions["joint_pos"].scale = 1.0
+    cfg.actions["joint_pos"].use_default_offset = False
+    twist = cfg.commands["twist"]
+    twist.ranges.lin_vel_x = (float(command[0]),) * 2
+    twist.ranges.lin_vel_y = (0.0, 0.0)
+    twist.ranges.ang_vel_z = (float(command[1]),) * 2
+    twist.rel_standing_envs = 0.0
+
+    env = ManagerBasedRlEnv(cfg, device=args.device)
+    wrapper = RslRlVecEnvWrapper(env)
+    try:
+        walking_policy = SdkWalkingPolicy(env, args.model, reference)
+
+        def policy(_obs):
+            if env.episode_length_buf[0].item() == 0:
+                walking_policy.reset()
+            return walking_policy(command)
+
+        obs, _ = wrapper.reset()
+        print(f"Loaded {args.model} | command {command} | {CONTROL_DT * 1000:.0f} ms", flush=True)
+        if args.headless_seconds is None:
+            NativeMujocoViewer(wrapper, policy).run()
+            return
+
+        with torch.inference_mode():
+            done = False
+            for tick in range(round(args.headless_seconds / CONTROL_DT)):
+                obs, _, reset, _ = wrapper.step(policy(obs))
+                if reset[0].item():
+                    done = True
+                    break
+        position = walking_policy.robot.data.root_link_pos_w[0].cpu().numpy()
+        print(f"t={(tick + 1) * CONTROL_DT:.2f}s  xy={position[:2].round(3)}  z={position[2]:.3f}  reset={done}")
+    finally:
+        wrapper.close()
+
+
+if __name__ == "__main__":
+    main()

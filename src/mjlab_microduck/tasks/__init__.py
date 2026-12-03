@@ -79,7 +79,23 @@ from .microduck_roulade_env_cfg import (
     MicroduckRouladeRlCfg,
 )
 from .backlash import make_backlash_variant
+from .qmini_look_diagonal_env_cfg import QMiniDiagonalLookRlCfg, make_qmini_look_diagonal_env_cfg
+from .qmini_side_swing_env_cfg import QMiniSideSwingRlCfg, make_qmini_side_swing_env_cfg
 from .qmini_velocity_env_cfg import QMiniRlCfg, make_qmini_velocity_env_cfg
+
+register_mjlab_task(
+    task_id="Mjlab-Look-Diagonal-Flat-QMini",
+    env_cfg=make_qmini_look_diagonal_env_cfg(),
+    play_env_cfg=make_qmini_look_diagonal_env_cfg(play=True),
+    rl_cfg=QMiniDiagonalLookRlCfg,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-SideSwing-Flat-QMini",
+    env_cfg=make_qmini_side_swing_env_cfg(),
+    play_env_cfg=make_qmini_side_swing_env_cfg(play=True),
+    rl_cfg=QMiniSideSwingRlCfg,
+)
 
 register_mjlab_task(
     task_id="Mjlab-Velocity-Flat-QMini",
