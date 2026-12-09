@@ -6,39 +6,56 @@ from math import pi, tau
 from pathlib import Path
 
 import torch
-from mjlab.envs import ManagerBasedRlEnv
-from mjlab.managers import MetricsTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
+from mjlab.envs import ManagerBasedRlEnv, mdp as lab_mdp
+from mjlab.envs.mdp import dr
+from mjlab.managers import EventTermCfg, MetricsTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.utils.lab_api.math import euler_xyz_from_quat, quat_apply_inverse
 from tensordict import TensorDict
 
+from mjlab_microduck.robot.qmini_constants import QMINI_FOOT_GEOMS, get_qmini_spec
 from mjlab_microduck.tasks import mdp
 from mjlab_microduck.tasks.qmini_birl_terrain import (
     HEIGHT_SPACING, MAX_TERRAIN_HEIGHT, TERRAIN_TILES, TILE_SAMPLES, TILE_SIZE, make_q2_terrain,
 )
 from mjlab_microduck.tasks.qmini_velocity_env_cfg import QMiniRlCfg, make_qmini_velocity_env_cfg
 from play_qmini_sdk_onnx import CONTROL_DT, JOINT_NAMES, REFERENCE
-from train_qmini_sdk_look import DelayedSensors, make_env_cfg as make_sdk_env_cfg, training_robot_spec
 
 
 IMU_GRAVITY_Z = 9.8
+HISTORY = 50
 ANKLE_BODIES = ("ankle_pitch_l", "ankle_pitch_r")
 ANKLE_HEIGHT_OFFSET = 0.10
 
 
 def birl_robot_spec():
-    return training_robot_spec()
+    spec = get_qmini_spec()
+    for name in QMINI_FOOT_GEOMS:
+        spec.geom(name).priority = 1
+    return spec
 
 
-class BirlImuHistory(DelayedSensors):
-    """Read the IMU rigid body and difference its velocity each physics step."""
+class BirlImuHistory:
+    """Sample delayed QMini measurements with per-substep velocity differences."""
 
     def __init__(self, cfg, env):
-        super().__init__(cfg, env)
+        self.robot = env.scene["robot"]
+        self.body_id = self.robot.body_names.index("imu_in_torso")
+        self.order = [self.robot.joint_names.index(j) for j in JOINT_NAMES]
+        self.buffer = torch.zeros((HISTORY, env.num_envs, 25), device=env.device)
+        self.index = 0
+        self.age = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self.env_ids = torch.arange(env.num_envs, device=env.device)
+        self.noise_scale = self.buffer.new_tensor([0.15] * 2 + [0.3] * 3 + [0.1] * 10 + [1.2] * 10)
+        self.noise = torch.zeros_like(self.buffer[0])
+        env.qmini_sdk_sensors = self
         self.last_velocity = self.buffer.new_zeros((env.num_envs, 3))
         self.acceleration = self.buffer.new_zeros((*self.buffer.shape[:2], 3))
         self.acceleration_noise = torch.zeros_like(self.last_velocity)
+
+    def quaternion(self):
+        return self.robot.data.body_link_quat_w[:, self.body_id]
 
     def read(self):
         scene = self.robot.data
@@ -46,6 +63,9 @@ class BirlImuHistory(DelayedSensors):
         gyro = quat_apply_inverse(quaternion, scene.body_link_ang_vel_w[:, self.body_id])
         return torch.cat((euler(quaternion)[:, :2], gyro,
                           scene.joint_pos[:, self.order], scene.joint_vel[:, self.order]), dim=1)
+
+    def reset(self, env_ids=None):
+        self.age[slice(None) if env_ids is None else env_ids] = 0
 
     def __call__(self, env):
         velocity = self.robot.data.body_com_lin_vel_w[:, self.body_id]
@@ -56,7 +76,19 @@ class BirlImuHistory(DelayedSensors):
             self.acceleration_noise.uniform_(-3., 3.)
         self.acceleration[self.index] = (accel + self.acceleration_noise).clamp(-30., 30.)
         self.last_velocity.copy_(velocity)
-        return super().__call__(env)
+        if env._sim_step_counter % 5 == 1:
+            self.noise.uniform_(-1, 1).mul_(self.noise_scale)
+        self.buffer[self.index] = self.read() + self.noise
+        self.index = (self.index + 1) % HISTORY
+        self.age.add_(1).clamp_(max=HISTORY)
+        return torch.zeros_like(self.age, dtype=torch.float32)
+
+    def sample(self, delays):
+        angle, rate, joint = [(self.index - self.age.clamp(min=1, max=d)) % HISTORY for d in delays]
+        delayed = torch.cat((self.buffer[angle, self.env_ids, :2],
+                             self.buffer[rate, self.env_ids, 2:5],
+                             self.buffer[joint, self.env_ids, 5:]), dim=1)
+        return torch.where(self.age[:, None] > 0, delayed, self.read())
 
     def sample_acceleration(self, delay):
         index = (self.index - self.age.clamp(min=1, max=delay)) % self.acceleration.shape[0]
@@ -66,7 +98,6 @@ class BirlImuHistory(DelayedSensors):
 
 def make_env_cfg(num_envs, seed):
     cfg = make_qmini_velocity_env_cfg()
-    sdk = make_sdk_env_cfg(num_envs, seed)
     robot = cfg.scene.entities["robot"]
     cfg.scene.entities["robot"] = replace(
         robot, spec_fn=birl_robot_spec,
@@ -86,14 +117,35 @@ def make_env_cfg(num_envs, seed):
     cfg.commands["twist"].rel_world_envs = 0.
     cfg.commands["twist"].init_velocity_prob = 0.
     cfg.observations.clear()
-    cfg.events = sdk.events
-    cfg.events["reset_base"].params["pose_range"].update(x=(-1., 1.), y=(-1., 1.), z=(0., 0.))
-    cfg.events["reset_joints"].params.update(position_range=(-0.1, 0.1), velocity_range=(-0.5, 0.5))
-    for name in ("joint_friction", "joint_damping"):
-        cfg.events[name].params["operation"] = "scale"
     contact = SceneEntityCfg("robot", geom_names=".*")
-    for name in ("contact_friction", "contact_restitution"):
-        cfg.events[name].params["asset_cfg"] = contact
+    cfg.events = {
+        "reset_base": EventTermCfg(func=lab_mdp.reset_root_state_uniform, mode="reset", params={
+            "pose_range": {
+                "z": (0., 0.), **dict.fromkeys(("roll", "pitch", "yaw"), (-0.2, 0.2)),
+                "x": (-1., 1.), "y": (-1., 1.),
+            },
+            "velocity_range": dict.fromkeys(("x", "y", "roll", "pitch", "yaw"), (-0.5, 0.5)) | {"z": (-0.2, 0.2)},
+        }),
+        "reset_joints": EventTermCfg(func=lab_mdp.reset_joints_by_offset, mode="reset", params={
+            "position_range": (-0.1, 0.1), "velocity_range": (-0.5, 0.5),
+        }),
+        "contact_friction": EventTermCfg(func=dr.geom_friction, mode="startup", params={
+            "ranges": (0.2, 1.5), "asset_cfg": contact, "shared_random": True,
+        }),
+        "contact_restitution": EventTermCfg(
+            func=mdp.qmini_birl_randomize_contact_recovery, mode="startup", params={"asset_cfg": contact},
+        ),
+        "joint_friction": EventTermCfg(func=dr.joint_friction, mode="startup", params={
+            "ranges": (0.8, 1.2), "operation": "scale",
+        }),
+        "joint_damping": EventTermCfg(func=dr.joint_damping, mode="startup", params={
+            "ranges": (0.8, 1.2), "operation": "scale",
+        }),
+        "mass_inertia": EventTermCfg(func=mdp.qmini_birl_randomize_inertial_properties, mode="startup"),
+        "motor_response": EventTermCfg(func=mdp.qmini_birl_randomize_motor_response, mode="reset"),
+        "push": EventTermCfg(func=mdp.qmini_birl_push, mode="interval",
+                             interval_range_s=(3., 3.), is_global_time=True),
+    }
     cfg.rewards = {"birl": RewardTermCfg(func=mdp.qmini_birl_reward, weight=1.)}
     cfg.scene.sensors = (
         *[sensor for sensor in cfg.scene.sensors if sensor.name != "foot_height_scan"],
@@ -284,7 +336,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--output-dir", type=Path, default=Path("logs/rsl_rl/qmini_birl_original_torque"))
+    parser.add_argument("--output-dir", type=Path, default=Path("logs/rsl_rl/qmini_birl_walk"))
     args = parser.parse_args()
     env = ManagerBasedRlEnv(make_env_cfg(args.num_envs, args.seed), device=args.device)
     try:

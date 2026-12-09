@@ -17,7 +17,7 @@ from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand, Un
 from mjlab.tasks.velocity.mdp import observations as _velocity_obs
 from mjlab.managers.command_manager import CommandTerm
 from mjlab.managers import CommandTermCfg, RewardTermCfg
-from mjlab.managers.event_manager import requires_model_fields
+from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import euler_xyz_from_quat, matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis
 from rsl_rl.algorithms.ppo import PPO as _PPO
 
@@ -5382,294 +5382,6 @@ class UniformPoseCommandCfg(CommandTermCfg):
         return UniformPoseCommand(self, env)
 
 
-class QMiniLookCommand(UniformPoseCommand):
-    """Slewed trunk pitch-up and yaw in the last two command slots."""
-
-    cfg: "QMiniLookCommandCfg"
-
-    def __init__(self, cfg: "QMiniLookCommandCfg", env: ManagerBasedRlEnv):
-        super().__init__(cfg, env)
-        self.target = self._command.clone()
-
-    def reset(self, env_ids: torch.Tensor) -> dict[str, float]:
-        self._command[env_ids] = 0.0
-        return super().reset(env_ids)
-
-    def _resample_command(self, env_ids: torch.Tensor) -> None:
-        if self.cfg.play_sequence:
-            sequence = self._command.new_tensor(self.cfg.play_sequence)
-            self.target[env_ids, 1:] = sequence[self.command_counter[env_ids] % len(sequence)]
-        else:
-            current = self._command[env_ids].clone()
-            super()._resample_command(env_ids)
-            self.target[env_ids] = self._command[env_ids]
-            self._command[env_ids] = current
-            if self.cfg.level_pitch_prob > 0:
-                level = torch.rand(len(env_ids), device=self.device) < self.cfg.level_pitch_prob
-                self.target[env_ids[level], 1] = 0.0
-
-    def _update_command(self) -> None:
-        step = self.cfg.rate * self._env.step_dt
-        delta = self.target - self._command
-        update = delta.clamp(-step, step)
-        if self.cfg.pitch_rate is not None:
-            pitch_step = self.cfg.pitch_rate * self._env.step_dt
-            update[:, 1] = delta[:, 1].clamp(-pitch_step, pitch_step)
-        self._command += update
-
-
-@_dataclass(kw_only=True)
-class QMiniLookCommandCfg(UniformPoseCommandCfg):
-    rate: float
-    pitch_rate: float | None = None
-    play_sequence: tuple[tuple[float, float], ...] = ()
-    level_pitch_prob: float = 0.0
-
-    def build(self, env: ManagerBasedRlEnv) -> QMiniLookCommand:
-        return QMiniLookCommand(self, env)
-
-
-def qmini_yaw_tracking(
-    env: ManagerBasedRlEnv,
-    command_name: str,
-    sensor_name: str,
-    std: float,
-    pitch_std: float | None = None,
-    neutral_pitch_up: float = 0.0,
-) -> torch.Tensor:
-    robot = env.scene["robot"]
-    target = env.command_manager.get_command(command_name)
-    error = wrap_to_pi(robot.data.heading_w - target[:, 2])
-    env.extras["log"]["Metrics/qmini_yaw_error_deg"] = torch.rad2deg(error.abs()).mean()
-    cost = error.square() / std**2
-    if pitch_std is not None:
-        pitch_up = torch.asin((-robot.data.projected_gravity_b[:, 0]).clamp(-1, 1))
-        pitch_error = pitch_up - neutral_pitch_up - target[:, 1]
-        env.extras["log"]["Metrics/qmini_pitch_error_deg"] = torch.rad2deg(pitch_error.abs()).mean()
-        cost = cost + pitch_error.square() / pitch_std**2
-    return torch.exp(-cost) * (qmini_missing_support(env, sensor_name) == 0.0)
-
-
-def qmini_missing_support(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
-    """Fraction of physics substeps without two load-bearing feet."""
-    force = env.scene[sensor_name].data.force_history
-    assert force is not None
-    both = (force[..., 2].abs() >= 5.0).all(dim=1)
-    missing = 1.0 - both.float().mean(dim=1)
-    env.extras["log"]["Metrics/qmini_double_support"] = 1.0 - missing.mean()
-    return missing
-
-
-def qmini_look_reference_offsets(
-    command: torch.Tensor, gains: tuple[tuple[float, float, float], ...]
-) -> torch.Tensor:
-    pitch_yaw = command[:, 1:]
-    features = torch.cat((pitch_yaw, pitch_yaw.prod(dim=1, keepdim=True)), dim=1)
-    return features @ command.new_tensor(gains).T
-
-
-def qmini_look_reference_pose(
-    env: ManagerBasedRlEnv,
-    command_name: str,
-    asset_cfg: SceneEntityCfg,
-    gains: tuple[tuple[float, float, float], ...],
-) -> torch.Tensor:
-    """Joint-space guidance from fixed-foot inverse kinematics about neutral."""
-    robot = env.scene[asset_cfg.name]
-    joint = robot.data.joint_pos[:, asset_cfg.joint_ids]
-    target = env.command_manager.get_command(command_name)
-    reference = robot.data.default_joint_pos[:, asset_cfg.joint_ids]
-    target_joint = reference + qmini_look_reference_offsets(target, gains)
-    return torch.exp(-((joint - target_joint) / 0.06).square().mean(dim=1))
-
-
-class qmini_foot_anchor_cost:
-    """Charge displacement from each foot's settled position and heading."""
-
-    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
-        self.offset_xy = torch.zeros((env.num_envs, 2, 2), device=env.device)
-        self.heading = torch.zeros((env.num_envs, 2), device=env.device)
-        self.needs_anchor = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-
-    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
-        self.needs_anchor[slice(None) if env_ids is None else env_ids] = True
-
-    def __call__(
-        self,
-        env: ManagerBasedRlEnv,
-        asset_cfg: SceneEntityCfg,
-        position_scale: float,
-        yaw_scale: float,
-    ) -> torch.Tensor:
-        robot = env.scene[asset_cfg.name]
-        xy = robot.data.site_pos_w[:, asset_cfg.site_ids, :2]
-        axes = matrix_from_quat(robot.data.site_quat_w[:, asset_cfg.site_ids])
-        yaw = torch.atan2(axes[..., 1, 0], axes[..., 0, 0])
-        # Allow the initial position servo and contact constraints to settle.
-        settling = self.needs_anchor | (env.episode_length_buf <= 5)
-        self.offset_xy[:] = torch.where(settling[:, None, None], xy, self.offset_xy)
-        self.heading[:] = torch.where(settling[:, None], yaw, self.heading)
-        self.needs_anchor.zero_()
-        offset = (xy - self.offset_xy).norm(dim=-1)
-        angle = wrap_to_pi(yaw - self.heading).abs()
-        env.extras["log"]["Metrics/qmini_foot_drift_mm"] = 1000.0 * offset.mean()
-        scaled_offset = offset / position_scale
-        # Quadratic for small slips, with a linear cost for larger displacement.
-        translation = torch.where(
-            scaled_offset <= 1.0, scaled_offset.square(), 2.0 * scaled_offset - 1.0
-        )
-        return (translation + (angle / yaw_scale).square()).mean(dim=1).clamp(max=12)
-
-
-class QMiniSwingCommand(UniformPoseCommand):
-    """Signed swing side and normalized elapsed time for a single side swing."""
-
-    cfg: "QMiniSwingCommandCfg"
-
-    def _resample_command(self, env_ids: torch.Tensor) -> None:
-        if self.cfg.play:
-            side = 1 - 2 * (self.command_counter[env_ids] % 2)
-        else:
-            side = 1 - 2 * torch.randint(2, (len(env_ids),), device=self.device)
-        self._command[env_ids, 0] = side.float()
-        self._command[env_ids, 1:] = 0.0
-
-    def _update_command(self) -> None:
-        elapsed = self.cfg.resampling_time_range[1] - self.time_left
-        self._command[:, 1] = (
-            (elapsed - self.cfg.settle_time) / self.cfg.swing_duration
-        ).clamp(0.0, 1.0)
-
-
-@_dataclass(kw_only=True)
-class QMiniSwingCommandCfg(UniformPoseCommandCfg):
-    swing_duration: float
-    settle_time: float = 0.7
-    play: bool = False
-
-    def build(self, env: ManagerBasedRlEnv) -> QMiniSwingCommand:
-        return QMiniSwingCommand(self, env)
-
-
-class qmini_side_swing_reward:
-    """Credit lateral clearance only during real single support, then require a return."""
-
-    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
-        self.feet = torch.zeros((env.num_envs, 2, 3), device=env.device)
-        self.ready = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-        self.reached = self.ready.clone()
-        self.completed = self.ready.clone()
-        self.keep_support = torch.ones_like(self.ready)
-        self.ids = torch.arange(env.num_envs, device=env.device)
-
-    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
-        ids = slice(None) if env_ids is None else env_ids
-        self.ready[ids] = False
-        self.reached[ids] = False
-        self.completed[ids] = False
-        self.keep_support[ids] = True
-
-    def __call__(
-        self,
-        env: ManagerBasedRlEnv,
-        asset_cfg: SceneEntityCfg,
-        sensor_name: str,
-        command_name: str,
-        lift_target: float,
-        outward_target: float,
-        spread_target: float,
-        hip_roll_target: float,
-    ) -> torch.Tensor:
-        robot = env.scene[asset_cfg.name]
-        command = env.command_manager.get_command(command_name)
-        side, phase = command[:, 0], command[:, 1]
-        support_idx = (side < 0).long()
-        swing_idx = 1 - support_idx
-        positions = robot.data.site_pos_w[:, asset_cfg.site_ids]
-        settling = (phase == 0) | ~self.ready
-        self.feet[:] = torch.where(settling[:, None, None], positions, self.feet)
-        self.ready.fill_(True)
-        self.reached &= ~settling
-        self.completed &= ~settling
-        self.keep_support |= settling
-
-        delta = positions - self.feet
-        support_drift = delta[self.ids, support_idx, :2].norm(dim=-1)
-        swing_delta = delta[self.ids, swing_idx]
-        lift = swing_delta[:, 2].clamp(min=0)
-        root_axes = matrix_from_quat(robot.data.root_link_quat_w)
-        lateral = root_axes[:, :, 1]
-        foot_offsets = positions - robot.data.root_link_pos_w[:, None]
-        spread = (foot_offsets * lateral[:, None]).sum(dim=-1)
-        spread = torch.stack((spread[:, 0], -spread[:, 1]), dim=-1)
-        world_outward = (-side * swing_delta[:, 1]).clamp(min=0)
-
-        sensor = env.scene[sensor_name].data
-        contact_force = sensor.force[..., 2].abs()
-        support_force = contact_force[self.ids, support_idx]
-        swing_force = contact_force[self.ids, swing_idx]
-        supported_substeps = sensor.force_history[self.ids, support_idx, :, 2].abs() > 5
-        support_down = supported_substeps.all(dim=1)
-        swing_air = (sensor.found[self.ids, swing_idx] == 0) & (swing_force < 1.0)
-        usable = support_down & (support_drift < 0.035)
-        shifting = (phase > 0.05) & (phase < 0.36)
-        swing_window = (phase >= 0.28) & (phase <= 0.72)
-        moving = (phase > 0.05) & (phase < 0.95)
-        self.keep_support &= ~(moving & ~support_down)
-        active_swing = swing_window & usable & swing_air
-        full_swing = (
-            active_swing & (lift >= 0.65 * lift_target)
-            & (world_outward >= 0.65 * outward_target)
-            & (spread > spread_target - 0.055).all(dim=-1)
-        )
-        self.reached |= full_swing
-
-        double_support = (contact_force > 8.0).all(dim=1)
-        returned = (
-            double_support & (delta[..., :2].norm(dim=-1) < 0.035).all(dim=1)
-            & (robot.data.projected_gravity_b[:, 2] < -0.96)
-        )
-        landing = phase > 0.72
-        new_success = (phase >= 0.95) & returned & self.reached & self.keep_support & ~self.completed
-        self.completed |= new_success
-
-        load = support_force / (support_force + swing_force).clamp(min=1)
-        lift_score = (lift / lift_target).clamp(max=1)
-        outward_score = (world_outward / outward_target).clamp(max=1)
-        spread_score = torch.exp(-((spread - spread_target) / 0.055).square().mean(dim=-1))
-        phase_blend = ((0.5 - (phase - 0.5).abs()) / 0.35).clamp(0, 1)
-        joint_offset = robot.data.joint_pos[:, asset_cfg.joint_ids] - robot.data.default_joint_pos[:, asset_cfg.joint_ids]
-        hip_roll = torch.stack((joint_offset[:, 0], -joint_offset[:, 1]), dim=-1)
-        hip_error = hip_roll - hip_roll_target * phase_blend[:, None]
-        knee_error = joint_offset[:, 2:]
-        pose_score = torch.exp(
-            -(hip_error / 0.14).square().mean(dim=-1)
-            - (knee_error / 0.18).square().mean(dim=-1)
-        )
-        stand_error = robot.data.joint_pos - robot.data.default_joint_pos
-        stand_score = torch.exp(-(stand_error / 0.12).square().mean(dim=-1))
-        standing = ((phase <= 0.02) | (phase >= 0.95)) & double_support
-        swing_score = lift_score * (0.3 + 0.35 * outward_score + 0.35 * spread_score)
-        # Give the policy a gradient before the first clean liftoff.
-        unload = (1.0 - swing_force / 45.0).clamp(0.0, 1.0)
-        planted = supported_substeps.float().mean(dim=1) * torch.exp(-(support_drift / 0.025).square())
-        prelift = swing_window * planted * unload * (0.5 + lift_score)
-        log = env.extras["log"]
-        log["Metrics/qmini_swing_lift_m"] = (lift * active_swing).mean()
-        log["Metrics/qmini_swing_outward_m"] = (world_outward * active_swing).mean()
-        log["Metrics/qmini_swing_support_spread_m"] = (spread[self.ids, support_idx] * active_swing).mean()
-        log["Metrics/qmini_swing_completed"] = self.completed.float().mean()
-        return (
-            0.8 * shifting * usable * load
-            + 2.0 * prelift
-            + 5.0 * active_swing * (0.2 + 0.8 * swing_score)
-            + 0.9 * usable * pose_score
-            + 1.5 * standing * stand_score
-            + landing * returned
-            + 12.0 * new_success
-        )
-
-
 class StandingGatedPoseCommand(UniformPoseCommand):
     """UniformPoseCommand that is only ACTIVE while the twist command is standing.
 
@@ -8021,115 +7733,52 @@ def roulade_lateral_velocity_penalty(
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
 
 
-def qmini_sdk_look_tracking(env):
-    target = env.command_manager.get_command("twist")[:, 1:]
-    robot = env.scene["robot"].data
-    pitch = (-robot.projected_gravity_b[:, 0]).clamp(-1, 1).asin() + math.radians(2.09)
-    yaw = wrap_to_pi(robot.heading_w - env.qmini_look_origin)
-    pitch_error = (pitch - target[:, 0]) / 0.14
-    yaw_error = wrap_to_pi(yaw - target[:, 1]) / 0.18
-    return 0.6 / (1 + pitch_error.square()) + 0.4 / (1 + yaw_error.square())
+@requires_model_fields("body_mass", "body_inertia", recompute=RecomputeLevel.set_const)
+def qmini_birl_randomize_inertial_properties(env, env_ids):
+    robot = env.scene["robot"]
+    env_ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
+    ids = robot.indexing.body_ids
+    base = robot.body_names.index("base_link")
+    shape = (len(env_ids), 1)
+    scale = torch.empty(shape, device=env.device).uniform_(0.5, 1.5).expand(-1, len(ids)).clone()
+    scale[:, base].uniform_(0.4, 1.7)
+    inertia = torch.empty(shape + (1,), device=env.device).uniform_(0.5, 1.5)
+    env.sim.model.body_mass[env_ids[:, None], ids] = env.sim.get_default_field("body_mass")[ids] * scale
+    env.sim.model.body_inertia[env_ids[:, None], ids] = env.sim.get_default_field("body_inertia")[ids] * inertia
 
 
-def _qmini_sdk_look_settled(env):
-    command = env.command_manager.get_term("twist")
-    return (command.target - command.command).abs().amax(dim=1) < 0.025
+@requires_model_fields("actuator_gainprm", "actuator_biasprm")
+def qmini_birl_randomize_motor_response(env, env_ids):
+    ids = torch.cat([actuator.global_ctrl_ids for actuator in env.scene["robot"].actuators])
+    strength, kp, kd = torch.empty((3, len(env_ids), len(ids)), device=env.device).uniform_(0.8, 1.2)
+    gain = env.sim.get_default_field("actuator_gainprm")[ids, 0]
+    bias = env.sim.get_default_field("actuator_biasprm")[ids]
+    env.sim.model.actuator_gainprm[env_ids[:, None], ids, 0] = gain * strength * kp
+    env.sim.model.actuator_biasprm[env_ids[:, None], ids, 1] = bias[:, 1] * strength * kp
+    env.sim.model.actuator_biasprm[env_ids[:, None], ids, 2] = bias[:, 2] * strength * kd
 
 
-def _qmini_sdk_look_recovering(env):
-    last_push = getattr(env, "qmini_look_last_push_step", -1000)
-    return env.common_step_counter - last_push < round(0.8 / env.step_dt)
+@requires_model_fields("geom_solref")
+def qmini_birl_randomize_contact_recovery(env, env_ids, asset_cfg):
+    env_ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
+    ids = env.scene[asset_cfg.name].indexing.geom_ids[asset_cfg.geom_ids]
+    # Approximate restitution as the damping ratio of a compliant contact.
+    log_restitution = torch.empty((len(env_ids), 1), device=env.device).uniform_(1e-5, 0.1).log()
+    damping = -log_restitution / (log_restitution.square() + torch.pi**2).sqrt()
+    env.sim.model.geom_solref[env_ids[:, None], ids, 1] = damping
 
 
-def qmini_sdk_look_stillness(env):
-    robot = env.scene["robot"].data
-    return _qmini_sdk_look_settled(env) * robot.root_link_ang_vel_b.square().sum(dim=1)
-
-
-def qmini_sdk_look_roll_cost(env):
-    gravity = env.scene["robot"].data.projected_gravity_b
-    roll = torch.atan2(-gravity[:, 1], -gravity[:, 2]).abs()
-    error = (roll - math.radians(3)).clamp(min=0) / math.radians(12)
-    if _qmini_sdk_look_recovering(env):
-        return 0.25 * error.square().clamp(max=4)
-    return (0.25 + 0.75 * _qmini_sdk_look_settled(env)) * error.square().clamp(max=4)
-
-
-def qmini_sdk_look_foot_parallel_cost(env, asset_cfg, sensor_name):
-    data = env.scene[asset_cfg.name].data
-    forward = matrix_from_quat(data.site_quat_w[:, asset_cfg.site_ids])[..., :2, 0]
-    yaw = torch.atan2(forward[..., 1], forward[..., 0])
-    difference = wrap_to_pi(yaw[:, 0] - yaw[:, 1]).abs()
-    error = (difference - math.radians(6)).clamp(min=0) / math.radians(18)
-    force = env.scene[sensor_name].data.force
-    both_loaded = (force[..., 2].abs() > 8.0).all(dim=1)
-    steady = data.root_link_ang_vel_b.norm(dim=1) < 0.5
-    eligible = both_loaded & steady & _qmini_sdk_look_settled(env)
-    if _qmini_sdk_look_recovering(env):
-        eligible = torch.zeros_like(eligible)
-    return eligible * error.square().clamp(max=4)
-
-
-def qmini_sdk_look_translation(env):
-    robot = env.scene["robot"].data
-    return robot.root_link_lin_vel_w[:, :2].square().sum(dim=1)
-
-
-def qmini_sdk_look_idle_stance(env):
-    robot = env.scene["robot"].data
-    idle = env.command_manager.get_command("twist")[:, 1:].abs().amax(dim=1) < 0.025
-    error = (robot.joint_pos - robot.default_joint_pos).square().mean(dim=1)
-    return idle * torch.exp(-error / 0.04)
-
-
-def qmini_sdk_look_push(env, env_ids, amplitude_scale: float = 1.0):
+def qmini_birl_push(env, env_ids):
     robot = env.scene["robot"]
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, device=env.device)
     iteration = env.common_step_counter / 24
-    amplitude = amplitude_scale * 0.5 * (1 + min(iteration / 3000, 0.5))
+    amplitude = 0.5 * (1 + min(iteration / 3000, 0.5))
     velocity = torch.empty((len(env_ids), 6), device=env.device).uniform_(-amplitude, amplitude)
     robot.write_root_link_velocity_to_sim(velocity, env_ids=env_ids)
-    env.qmini_look_last_push_step = env.common_step_counter
-
-
-def qmini_birl_look_pose_error(env):
-    """Pitch-up and yaw tracking errors relative to the neutral heading."""
-    state = env.qmini_birl
-    imu = state.sensors.quaternion()
-    _, pitch, yaw = euler_xyz_from_quat(imu)
-    pose = torch.stack((-wrap_to_pi(pitch), wrap_to_pi(yaw - state.look_origin)), dim=-1)
-    target = env.command_manager.get_command("twist")[:, 1:]
-    return wrap_to_pi(pose - target)
-
-
-def qmini_birl_look_tracking(env):
-    error = qmini_birl_look_pose_error(env)
-    widths = error.new_tensor((math.radians(6), math.radians(7)))
-    tracking = (1.0 / (1.0 + (error / widths).square())).mean(dim=1)
-    supported = env.scene["feet_ground_contact"].data.force.norm(dim=-1).sum(dim=1)
-    return tracking * (supported / 10.0).clamp(max=1.0)
-
-
-def qmini_birl_look_action_rate(env):
-    previous, current = env.qmini_birl.net_out_history[-2:]
-    return ((current[:, 2:] - previous[:, 2:]) / 15.0).square().mean(dim=1)
-
-
-def qmini_birl_look_default_pose_cost(env):
-    data = env.scene["robot"].data
-    return ((data.joint_pos - data.default_joint_pos) / 0.25).square().mean(dim=1)
 
 
 QMINI_BIRL_IMU_HEIGHT_TARGET = 0.45
-
-
-def qmini_birl_look_base_height_cost(env):
-    return ((env.qmini_birl.imu_height - QMINI_BIRL_IMU_HEIGHT_TARGET) / 0.05).square()
-
-
-def qmini_birl_look_error_deg(env, axis: int):
-    return torch.rad2deg(qmini_birl_look_pose_error(env)[:, axis].abs())
 
 
 def qmini_birl_fall(env):
