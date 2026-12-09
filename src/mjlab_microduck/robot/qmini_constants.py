@@ -10,6 +10,13 @@ QMINI_XML = Path(__file__).with_name("qmini") / "robot.xml"
 QMINI_BASE = "base_link"
 QMINI_FOOT_SITES = ("foot_l", "foot_r")
 QMINI_FOOT_GEOMS = ("foot_collision_l", "foot_collision_r")
+QMINI_JOINT_GAINS = {
+    "hip_yaw": (55.0, 0.3, 20.0),
+    "hip_roll": (105.0, 2.5, 60.0),
+    "hip_pitch": (75.0, 0.3, 20.0),
+    "knee_pitch": (45.0, 0.5, 20.0),
+    "ankle_pitch": (30.0, 0.25, 20.0),
+}
 
 
 def get_qmini_spec() -> mujoco.MjSpec:
@@ -42,13 +49,7 @@ QMINI_ROBOT_CFG = EntityCfg(
                 damping=kd,
                 effort_limit=effort,
             )
-            for joint, kp, kd, effort in (
-                ("hip_yaw", 55.0, 0.3, 20.0),
-                ("hip_roll", 105.0, 2.5, 60.0),
-                ("hip_pitch", 75.0, 0.3, 20.0),
-                ("knee_pitch", 45.0, 0.5, 20.0),
-                ("ankle_pitch", 30.0, 0.25, 20.0),
-            )
+            for joint, (kp, kd, effort) in QMINI_JOINT_GAINS.items()
         ),
     ),
 )

@@ -12,26 +12,36 @@ uv run scripts/play_dual_walk.py \
   --qmini-onnx logs/rsl_rl/qmini_velocity/2026-12-01_17-43-10_birl_swing/model_75.onnx \
   --viewer native
 
-# QMini 第 3–5 条在 MuJoCo 中复现原 RoboTamer SDK 的控制流程。
-# 三个模型共用 129→12 ONNX 接口和 15 ms 控制周期，只更换 --model。
-# 实机使用原 RoboTamerSdk4Qmini。其 C++ 程序从工作目录读取 policy.onnx，
-# 因此在 SDK 的 bin 目录用 policy.onnx 文件名放入所选模型即可，SDK 源码无需修改。
-# 原 SDK 的 run_interface 连接硬件，当前仓库的 MuJoCo 脚本负责仿真试跑。
+# QMini 第 3、5 条复现原 RoboTamer SDK 控制流程。原 SDK 的 C++ 程序
+# 从工作目录读取 policy.onnx，run_interface 连接硬件。
+# 第 4 条的摆头模型还需要归一化俯仰、偏航指令和相对航向输入。
 
 # 3. QMini 平地走路（原 SDK 走路模型）
 uv run scripts/play_qmini_sdk_onnx.py \
   --model policies/qmini_sdk_org_walk.onnx --vx 0.25
-
-# 4. QMini 转头（原单帧模型加 ONNX 适配层，左上，俯仰限幅 ±25°）
 uv run scripts/play_qmini_sdk_onnx.py \
-  --model policies/qmini_sdk_look_adapted.onnx --vx 0.5 --yaw-rate 1.0
+  --model "$(printf '%s\n' logs/rsl_rl/qmini_birl_native_diff_seed42/model_*.pt | sort -V | tail -n 1)" \
+  --seed 42 --vx 0.25
+
+# 3（粗糙地面）. 用 BIRL 训练环境查看本轮最新走路检查点，前进指令 0.25 m/s。
+uv run scripts/play_qmini_birl.py \
+  --model "$(printf '%s\n' logs/rsl_rl/qmini_birl_native_diff_seed42/model_*.pt | sort -V | tail -n 1)" \
+  --seed 42 --vx 0.25
+
+# 4. QMini 最新摆头模型（Q2 粗糙地面，自动循环左上、回中、右看、低头左看）
+uv run scripts/play_qmini_birl_look.py \
+  --model logs/rsl_rl/qmini_birl_look_no_teacher_seed42/latest.onnx --seed 42
+
+# 4（平地）. 同一个最新摆头模型，循环相同的动作。
+uv run scripts/play_qmini_birl_look.py \
+  --model logs/rsl_rl/qmini_birl_look_no_teacher_seed42/latest.onnx --seed 42 --flat
 
 # 5. QMini 侧摆（原单帧模型加 ONNX 适配层，左腿一次，右腿用 --yaw-rate -0.7）
 # 保持指令约 5.5 秒，回中后可再次触发。
 uv run scripts/play_qmini_sdk_onnx.py \
   --model policies/qmini_sdk_swing_adapted.onnx --vx 0 --yaw-rate 0.7
 
-# 6. QMini 键盘总控（三种模式共用第 3–5 条的 SDK ONNX 控制流程）
+# 6. QMini 键盘总控（三种模式使用原 SDK ONNX 控制流程）
 # 在启动命令的终端按键，无需回车。
 # 1 走路：W/S 前进/后退，A/D 左转/右转，X 停走
 # 2 转头：W/S 抬头/低头，A/D 左看/右看，可组合，X 回正
@@ -41,3 +51,17 @@ uv run scripts/play_qmini_sdk_onnx.py \
 # 切模式时先收住当前动作，再平滑过渡到下一模型的站姿。
 # Ctrl+C 退出。
 uv run scripts/play_qmini_keyboard.py --sdk-gestures
+
+# 6（新版摆头）. 按 2 后使用最新摆头模型。按键、走路和侧摆模型同上。
+uv run scripts/play_qmini_keyboard.py --sdk-gestures \
+  --birl-look-model logs/rsl_rl/qmini_birl_look_no_teacher_seed42/latest.onnx
+
+# 7. 在 Q2 粗糙地形查看踝刚体反馈版 BIRL 的最新检查点（seed 42）
+# 每次运行按轮数选最新的 .pt，以 0.25 m/s 前进指令打开 MuJoCo 窗口。
+uv run scripts/play_qmini_sdk_onnx.py \
+  --model "$(printf '%s\n' logs/rsl_rl/qmini_birl_ankle_seed42/model_*.pt | sort -V | tail -n 1)" \
+  --q2-terrain --seed 42 --vx 0.25
+
+uv run scripts/play_qmini_sdk_onnx.py \
+  --model "$(printf '%s\n' logs/rsl_rl/qmini_birl_original_torque_seed42/model_*.pt | sort -V | tail -n 1)" \
+  --q2-terrain --seed 42 --vx 0.95

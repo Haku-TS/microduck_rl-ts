@@ -18,7 +18,7 @@ from mjlab.tasks.velocity.mdp import observations as _velocity_obs
 from mjlab.managers.command_manager import CommandTerm
 from mjlab.managers import CommandTermCfg, RewardTermCfg
 from mjlab.managers.event_manager import requires_model_fields
-from mjlab.utils.lab_api.math import matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis
+from mjlab.utils.lab_api.math import euler_xyz_from_quat, matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis
 from rsl_rl.algorithms.ppo import PPO as _PPO
 
 # ---------------------------------------------------------------------------
@@ -8019,3 +8019,313 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+def qmini_sdk_look_tracking(env):
+    target = env.command_manager.get_command("twist")[:, 1:]
+    robot = env.scene["robot"].data
+    pitch = (-robot.projected_gravity_b[:, 0]).clamp(-1, 1).asin() + math.radians(2.09)
+    yaw = wrap_to_pi(robot.heading_w - env.qmini_look_origin)
+    pitch_error = (pitch - target[:, 0]) / 0.14
+    yaw_error = wrap_to_pi(yaw - target[:, 1]) / 0.18
+    return 0.6 / (1 + pitch_error.square()) + 0.4 / (1 + yaw_error.square())
+
+
+def _qmini_sdk_look_settled(env):
+    command = env.command_manager.get_term("twist")
+    return (command.target - command.command).abs().amax(dim=1) < 0.025
+
+
+def _qmini_sdk_look_recovering(env):
+    last_push = getattr(env, "qmini_look_last_push_step", -1000)
+    return env.common_step_counter - last_push < round(0.8 / env.step_dt)
+
+
+def qmini_sdk_look_stillness(env):
+    robot = env.scene["robot"].data
+    return _qmini_sdk_look_settled(env) * robot.root_link_ang_vel_b.square().sum(dim=1)
+
+
+def qmini_sdk_look_roll_cost(env):
+    gravity = env.scene["robot"].data.projected_gravity_b
+    roll = torch.atan2(-gravity[:, 1], -gravity[:, 2]).abs()
+    error = (roll - math.radians(3)).clamp(min=0) / math.radians(12)
+    if _qmini_sdk_look_recovering(env):
+        return 0.25 * error.square().clamp(max=4)
+    return (0.25 + 0.75 * _qmini_sdk_look_settled(env)) * error.square().clamp(max=4)
+
+
+def qmini_sdk_look_foot_parallel_cost(env, asset_cfg, sensor_name):
+    data = env.scene[asset_cfg.name].data
+    forward = matrix_from_quat(data.site_quat_w[:, asset_cfg.site_ids])[..., :2, 0]
+    yaw = torch.atan2(forward[..., 1], forward[..., 0])
+    difference = wrap_to_pi(yaw[:, 0] - yaw[:, 1]).abs()
+    error = (difference - math.radians(6)).clamp(min=0) / math.radians(18)
+    force = env.scene[sensor_name].data.force
+    both_loaded = (force[..., 2].abs() > 8.0).all(dim=1)
+    steady = data.root_link_ang_vel_b.norm(dim=1) < 0.5
+    eligible = both_loaded & steady & _qmini_sdk_look_settled(env)
+    if _qmini_sdk_look_recovering(env):
+        eligible = torch.zeros_like(eligible)
+    return eligible * error.square().clamp(max=4)
+
+
+def qmini_sdk_look_translation(env):
+    robot = env.scene["robot"].data
+    return robot.root_link_lin_vel_w[:, :2].square().sum(dim=1)
+
+
+def qmini_sdk_look_idle_stance(env):
+    robot = env.scene["robot"].data
+    idle = env.command_manager.get_command("twist")[:, 1:].abs().amax(dim=1) < 0.025
+    error = (robot.joint_pos - robot.default_joint_pos).square().mean(dim=1)
+    return idle * torch.exp(-error / 0.04)
+
+
+def qmini_sdk_look_push(env, env_ids, amplitude_scale: float = 1.0):
+    robot = env.scene["robot"]
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    iteration = env.common_step_counter / 24
+    amplitude = amplitude_scale * 0.5 * (1 + min(iteration / 3000, 0.5))
+    velocity = torch.empty((len(env_ids), 6), device=env.device).uniform_(-amplitude, amplitude)
+    robot.write_root_link_velocity_to_sim(velocity, env_ids=env_ids)
+    env.qmini_look_last_push_step = env.common_step_counter
+
+
+def qmini_birl_look_pose_error(env):
+    """Pitch-up and yaw tracking errors relative to the neutral heading."""
+    state = env.qmini_birl
+    imu = state.sensors.quaternion()
+    _, pitch, yaw = euler_xyz_from_quat(imu)
+    pose = torch.stack((-wrap_to_pi(pitch), wrap_to_pi(yaw - state.look_origin)), dim=-1)
+    target = env.command_manager.get_command("twist")[:, 1:]
+    return wrap_to_pi(pose - target)
+
+
+def qmini_birl_look_tracking(env):
+    error = qmini_birl_look_pose_error(env)
+    widths = error.new_tensor((math.radians(6), math.radians(7)))
+    tracking = (1.0 / (1.0 + (error / widths).square())).mean(dim=1)
+    supported = env.scene["feet_ground_contact"].data.force.norm(dim=-1).sum(dim=1)
+    return tracking * (supported / 10.0).clamp(max=1.0)
+
+
+def qmini_birl_look_action_rate(env):
+    previous, current = env.qmini_birl.net_out_history[-2:]
+    return ((current[:, 2:] - previous[:, 2:]) / 15.0).square().mean(dim=1)
+
+
+def qmini_birl_look_default_pose_cost(env):
+    data = env.scene["robot"].data
+    return ((data.joint_pos - data.default_joint_pos) / 0.25).square().mean(dim=1)
+
+
+QMINI_BIRL_IMU_HEIGHT_TARGET = 0.45
+
+
+def qmini_birl_look_base_height_cost(env):
+    return ((env.qmini_birl.imu_height - QMINI_BIRL_IMU_HEIGHT_TARGET) / 0.05).square()
+
+
+def qmini_birl_look_error_deg(env, axis: int):
+    return torch.rad2deg(qmini_birl_look_pose_error(env)[:, axis].abs())
+
+
+def qmini_birl_fall(env):
+    state = env.qmini_birl
+    data = state.data
+    roll, pitch, _ = euler_xyz_from_quat(data.root_link_quat_w)
+    tilt = (wrap_to_pi(roll).abs() > 0.7) | (wrap_to_pi(pitch).abs() > 0.7)
+    contacts = env.scene["birl_fall_contact"].data.force.norm(dim=-1)
+    joint_position = data.joint_pos[:, state.sensors.order]
+    low = ((state.current_joint_act - state.lower).abs() < 0.02) & ((joint_position - state.lower).abs() < 0.02)
+    high = ((state.current_joint_act - state.upper).abs() < 0.02) & ((joint_position - state.upper).abs() < 0.02)
+    return tilt | (state.read_base_pos()[:, 2] < 0.2) | (contacts > 1.).any(dim=1) | (low | high).any(dim=1)
+
+
+# Adapted from RoboTamer4QminiTS env/tasks/birl_task.py.
+# Copyright (c) [2025] [Shandong University, Yanyun Chen, Tiyu Fang, Wenhao Tan,
+# Xing Fang, Kaiwen Li, Kunqi Zhang, and Wei zhang]
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERSholders BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+def qmini_birl_reward(env):
+    """Original BIRL weighted and clipped reward on the mjlab state adapter."""
+    self = env.qmini_birl
+    self.update_reward_state()
+    sensed = self.sensors.sample(self.delays)
+    roll_pitch = sensed[:, :2]
+    angular_velocity = sensed[:, 2:5]
+    constant_rew = torch.ones(self.num_envs, 1, device=self.device)
+    lin_vel_x_norm = torch.clip(torch.abs(self.commands[:, [0]]), min=0.3, max=2.) + 0.2
+    yaw_rate_norm = torch.clip(torch.abs(self.commands[:, [2]]), min=0.3, max=1.5) + 0.2
+    base_heit_rew = torch.exp(-70 * (self.imu_height[:, None] - QMINI_BIRL_IMU_HEIGHT_TARGET) ** 2)
+
+    balance_rew = 0.5 * (base_heit_rew * torch.exp(-torch.clip(5. / lin_vel_x_norm, min=2, max=8.) * torch.norm(roll_pitch, dim=-1, keepdim=True)) + 1.)
+
+    forward_vel_rew = torch.exp(-torch.clip(5. / lin_vel_x_norm, min=2., max=10.) * (
+            self.commands[:, [0]] - self.base_lin_vel[:, [0]]) ** 2) #* balance_rew
+    lateral_vel_rew = torch.exp(-torch.clip(5. / lin_vel_x_norm, min=3., max=15.) * torch.norm(self.base_lin_vel[:, [1]], dim=1, keepdim=True) ** 2)
+
+    yaw_rate_rew = torch.exp(-torch.clip(2. / yaw_rate_norm, min=2., max=6.) * (self.commands[:, [2]] - angular_velocity[:, [2]]) ** 2)
+
+    lateral_vel_rew += -0.6 / lin_vel_x_norm * torch.norm(self.base_lin_vel[:, [1]], dim=1, keepdim=True) * self.static_flag
+
+    ang_vel_rew = torch.exp(
+        -torch.clip(2. / lin_vel_x_norm, min=0.7, max=6.) * torch.norm(angular_velocity[:, :2], dim=1,
+                                                                        keepdim=True) ** 2)
+    base_acc_rew = -0.4 / lin_vel_x_norm * torch.norm((self.base_acc - self.gravity_reference) * 0.1, dim=1, keepdim=True)
+    base_acc_rew *= self.static_flag
+
+    vertical_vel_rew = torch.exp(-torch.clip(5. / lin_vel_x_norm, min=2., max=10.) * torch.norm(self.base_lin_vel[:, [2]], dim=1,
+                                                                       keepdim=True) ** 2)
+    vertical_vel_rew -= 0.2 / lin_vel_x_norm * torch.norm(self.base_lin_vel[:, 1:], dim=1, keepdim=True) * self.static_flag
+
+    support_foot_index = torch.where(self.foot_frc >= 10., True, False)
+    swing_foot_index = torch.where(self.foot_frc < 1., True, False)
+
+    foot_clear_rew = torch.sum(torch.logical_and(swing_foot_index, self.foot_swing_mask), dtype=torch.float, dim=1,keepdim=True) / self.num_legs
+
+    foot_support_rew = torch.sum(torch.logical_and(support_foot_index, self.foot_support_mask), dtype=torch.float,dim=1,keepdim=True) / self.num_legs
+    foot_support_rew *= self.static_flag
+    foot_clear_rew *= self.static_flag
+
+    foot_heit_score = 40. * torch.clip(self.foot_height, min=0.0, max=0.05)
+    foot_height_rew = torch.sum(self.foot_swing_mask * foot_heit_score, dim=1,keepdim=True).clip(max=2.) * self.static_flag
+
+    foot_height_rew += -20. * torch.sum((self.foot_height - 0.06).clip(min=0.), dim=1, keepdim=True)
+    foot_height_rew += -0.2 * torch.sum(self.foot_support_mask * foot_heit_score, dim=1,keepdim=True) * self.static_flag
+    foot_height_rew += -0.2 * torch.sum(support_foot_index * foot_heit_score, dim=1, keepdim=True) * self.static_flag
+
+    twist_rew = -torch.norm(roll_pitch, dim=-1, keepdim=True)
+
+    self.foot_frc_acc = (self.foot_frc - self.last_foot_frc).clone()
+    foot_soft_rew = -0.1 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.5) * torch.norm(self.foot_frc_acc, dim=1, keepdim=True) / 100.
+
+    self.last_foot_frc = self.foot_frc.clone().detach()
+
+    feet_contact_frc_rew = -torch.norm(self.foot_frc * self.foot_swing_mask, dim=1, keepdim=True) * self.static_flag
+    feet_contact_frc_rew += -torch.norm((torch.abs(self.foot_frc - 55.) * support_foot_index).clip(min=0.), dim=1, keepdim=True)
+
+    clip_foot_h = torch.abs(self.foot_height) + 0.03
+
+    foot_slip_rew = 2. * (lin_vel_x_norm * torch.sum(
+        (self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, 0]) * self.commands[:, [0]].sign() * self.foot_swing_mask,
+        dim=1, keepdim=True)).clip(min=-0., max=1.) * self.static_flag
+
+    foot_slip_rew += -0.5 * torch.norm(torch.norm(self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, [1]], dim=-1), dim=1,
+                                       keepdim=True) * self.static_flag
+
+    foot_slip_rew += 0.3 * torch.norm(torch.norm(self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, :2], dim=-1), dim=1, keepdim=True) * (
+            self.static_flag - 1.)
+
+    foot_slip_rew += -0.3 / lin_vel_x_norm * torch.norm(
+        0.1 * torch.norm(self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, :2], dim=-1) / clip_foot_h * self.foot_support_mask, dim=1,
+        keepdim=True) * self.static_flag
+
+    foot_vz_rew = -0.1 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(
+        torch.norm(self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, [2]].clip(max=0.), dim=-1) / clip_foot_h,
+        dim=1, keepdim=True) * self.static_flag
+
+    foot_vz_rew += 0.8 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(
+        torch.norm(self.foot_vel.view(self.num_envs, self.num_legs, -1)[:, :, [2]].clip(max=0.), dim=-1),
+        dim=1, keepdim=True) * (self.static_flag - 1.)
+
+    foot_acc_rew = -0.4 * torch.clip(1. / lin_vel_x_norm, min=0., max=2.) * torch.norm(self.foot_vel[:, [2, 5]], dim=1, keepdim=True)
+
+    action_smooth_rew = -0.3 * torch.clip(1. / lin_vel_x_norm, min=0., max=2.) * torch.norm(
+        self.action_history[-3] - 2. * self.action_history[-2] + self.action_history[-1], dim=1, keepdim=True)
+    net_out_smooth_rew = -0.2 * torch.clip(1. / lin_vel_x_norm, min=0., max=2.) * torch.norm(
+        (self.net_out_history[-3] - 2 * self.net_out_history[-2] + self.net_out_history[-1])[:, self.num_legs:],dim=1,keepdim=True) ** 2
+
+    action_constraint_rew = -0.1 * torch.clip(1. / lin_vel_x_norm, 0, 1.) * torch.norm((self.current_joint_act - self.ref_joint_action), dim=1, keepdim=True)
+    action_constraint_rew += -3. * torch.norm(((self.current_joint_act - self.ref_joint_action)[:, [0, 1, 5, 6]]), dim=1, keepdim=True) * self.static_flag
+
+    sa_constraint_rew = -0.1 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(self.current_joint_act - self.ref_joint_action, dim=1,keepdim=True) ** 2 * self.static_flag
+
+    sa_constraint_rew += -self.static_flag * torch.clip(1. / lin_vel_x_norm, 0, 1) * torch.norm(
+        ((self.joint_pos - self.ref_joint_action)[:, :5] * support_foot_index[:, [0]]), dim=1,
+        keepdim=True) ** 2
+    sa_constraint_rew += -self.static_flag * torch.clip(1. / lin_vel_x_norm, 0, 1) * torch.norm(
+        ((self.joint_pos - self.ref_joint_action)[:, 5:] * support_foot_index[:, [1]]), dim=1,
+        keepdim=True) ** 2
+
+    joint_pos_error_rew = - 0.4 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm((self.current_joint_act - self.joint_pos), dim=1,keepdim=True) ** 2
+
+    joint_velocity_rew = -0.4 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(self.joint_vel[:, :], dim=1,keepdim=True) ** 2
+    joint_velocity_rew += -torch.clip(1. / lin_vel_x_norm, 0, 1) * torch.norm(self.joint_vel[:, [0, 1, 5, 6]], dim=1,keepdim=True) ** 2
+
+    joint_tor_rew = -0.4 * torch.clip(1. / lin_vel_x_norm, min=0., max=2.) * torch.sum(
+        (torch.abs(self.react_tau[:, :]) - self.torque_limits[:]).clip(min=0.), dim=1, keepdim=True)
+
+    joint_tor_rew *= self.static_flag
+
+    pmf_rew = -0.02 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(
+        (self.net_out_history[-3] - 2 * self.net_out_history[-2] + self.net_out_history[-1])[:, :self.num_legs],
+        dim=1, keepdim=True)
+    pmf_rew += -0.5 * torch.clip(1 / lin_vel_x_norm, 0, 1.) * torch.norm(self.net_out_history[-1][:, :self.num_legs] * self.foot_support_mask, dim=1,keepdim=True) ** 2
+    pmf_rew *= self.static_flag
+
+    net_out_val_rew = -0.4 * torch.clip(1. / lin_vel_x_norm, min=0., max=1.) * torch.norm(self.net_out_history[-1][:, self.num_legs:], dim=1,keepdim=True) ** 2
+    foot_py_rew = -0.5 * (torch.norm(self.foot_euler[:, [1, 4]], dim=1, keepdim=True))
+
+    leg_width_rew = -torch.norm(torch.abs(self.foot_pos_hd[:, [1, 4]] - self.base_pos_hd[:, [1]]) - 0.14, dim=1, keepdim=True)
+
+    lsin = torch.sin(self.foot_phase.clone())
+    lcos = torch.cos(self.foot_phase.clone())
+    foot_phase_rew = -torch.norm(lsin[:, [0]] + lsin[:, [1]], dim=1, keepdim=True) ** 2
+    foot_phase_rew += -torch.norm(lcos[:, [0]] + lcos[:, [1]], dim=1, keepdim=True) ** 2
+    foot_phase_rew *= self.static_flag
+
+    rew_dict = dict(
+        constant=constant_rew * 0.3,
+        base_heit=base_heit_rew,
+        balance=balance_rew * 1.5,
+        fwd_vel=forward_vel_rew * 2.3,
+        yaw_rat=yaw_rate_rew * 2.5,
+        lateral_vel=lateral_vel_rew * 0.7,
+        vertical_vel=vertical_vel_rew * 0.6,
+        ang_vel=ang_vel_rew * 0.6,
+        twist=twist_rew * 2.5,
+        base_acc=base_acc_rew * balance_rew * 0.1,
+        foot_clr=foot_clear_rew * 1.,
+        foot_supt=foot_support_rew * 0.7,
+        foot_heit=foot_height_rew * 0.7,
+        leg_width_rew=leg_width_rew * balance_rew * 0.5,
+        act_const=action_constraint_rew * balance_rew * 0.2,
+        sa_const=sa_constraint_rew * balance_rew * 0.1,
+        foot_phase=foot_phase_rew * balance_rew * 0.3,
+        jnt_pos_err=joint_pos_error_rew * balance_rew * 0.2,
+        act_smo=action_smooth_rew * balance_rew * 1.5,
+        net_smo=net_out_smooth_rew * balance_rew * 0.001,
+        net_out_val=net_out_val_rew * balance_rew * 0.0001,
+        foot_slip=foot_slip_rew * balance_rew * 0.5,
+        foot_vz=foot_vz_rew * 0.2 * balance_rew,
+        foot_acc=foot_acc_rew * balance_rew * 0.05,
+        foot_sft=foot_soft_rew * 2.7 * balance_rew,
+        jnt_vel=joint_velocity_rew * balance_rew * 0.003,
+        feet_py=foot_py_rew * balance_rew * 0.5,
+        feet_frc=feet_contact_frc_rew * 0.001,
+        joint_tor=joint_tor_rew  * 0.001,
+        pmf=pmf_rew * balance_rew * 0.03
+    )
+    task_terms = ("fwd_vel", "yaw_rat", "ang_vel", "lateral_vel", "vertical_vel", "twist")
+    self.task_reward = sum(rew_dict[key] for key in task_terms).squeeze(1)
+    weighted_terms = torch.cat([value.clamp(-4, 5) for value in rew_dict.values()], dim=1)
+    return weighted_terms.sum(dim=1).clamp_min(0.)

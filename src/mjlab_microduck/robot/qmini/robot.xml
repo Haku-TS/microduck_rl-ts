@@ -13,12 +13,14 @@
     <mesh name="knee_pitch_l" file="knee_pitch_l.STL"/>
     <mesh name="ankle_pitch_l_white" file="ankle_pitch_l_white.stl"/>
     <mesh name="ankle_pitch_l_black" file="ankle_pitch_l_black.stl"/>
+    <mesh name="ankle_pitch_l_collision" file="ankle_pitch_l.STL"/>
     <mesh name="hip_yaw_r" file="hip_yaw_r.STL"/>
     <mesh name="hip_roll_r" file="hip_roll_r.STL"/>
     <mesh name="hip_pitch_r" file="hip_pitch_r.STL"/>
     <mesh name="knee_pitch_r" file="knee_pitch_r.STL"/>
     <mesh name="ankle_pitch_r_white" file="ankle_pitch_r_white.stl"/>
     <mesh name="ankle_pitch_r_black" file="ankle_pitch_r_black.stl"/>
+    <mesh name="ankle_pitch_r_collision" file="ankle_pitch_r.STL"/>
   </asset>
 
   <worldbody>
@@ -55,8 +57,7 @@
                 <joint name="ankle_pitch_l" pos="0 0 0" axis="0 1 0" range="-2.5 0" actuatorfrcrange="-20 20" damping="0.8" frictionloss="0.01"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="ankle_pitch_l_white"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="ankle_pitch_l_black"/>
-                <!-- Flat sole proxy sized from the bottom of the original ankle mesh. -->
-                <geom name="foot_collision_l" type="box" group="3" rgba="0 0 0 0" pos="0.002 -0.012 -0.0845" size="0.055 0.016 0.01"/>
+                <geom name="foot_collision_l" type="mesh" mesh="ankle_pitch_l_collision" group="3" rgba="0 0 0 0"/>
                 <site pos="0.002 -0.012 -0.0945" name="foot_l" size="0.01" rgba="0 0 0 0"/>
               </body>
             </body>
@@ -88,7 +89,7 @@
                 <joint name="ankle_pitch_r" pos="0 0 0" axis="0 -1 0" range="0 2.5" actuatorfrcrange="-20 20" damping="0.8" frictionloss="0.01"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_white" mesh="ankle_pitch_r_white"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" material="qmini_black" mesh="ankle_pitch_r_black"/>
-                <geom name="foot_collision_r" type="box" group="3" rgba="0 0 0 0" pos="0.002 0.012 -0.0845" size="0.055 0.016 0.01"/>
+                <geom name="foot_collision_r" type="mesh" mesh="ankle_pitch_r_collision" group="3" rgba="0 0 0 0"/>
                 <site pos="0.002 0.012 -0.0945" name="foot_r" size="0.01" rgba="0 0 0 0"/>
               </body>
             </body>

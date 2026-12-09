@@ -16,11 +16,14 @@ import tty
 import numpy as np
 import torch
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.managers import MetricsTermCfg
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
 from mjlab.viewer import NativeMujocoViewer
 
 from play_qmini_sdk_onnx import CONTROL_DT, JOINT_NAMES, REFERENCE, ROOT, WALK_MODEL, SdkWalkingPolicy
+from train_qmini_birl import euler
+from train_qmini_birl_look import LookImuHistory, wrap_angle
 
 LOOK_TASK = "Mjlab-Look-Diagonal-Flat-QMini"
 SWING_TASK = "Mjlab-SideSwing-Flat-QMini"
@@ -109,9 +112,53 @@ def terminal_input():
         termios.tcsetattr(fd, termios.TCSADRAIN, settings)
 
 
+def add_look_imu(cfg):
+    cfg.metrics["sdk_sensors"] = MetricsTermCfg(func=LookImuHistory, per_substep=True)
+
+
+class BirlKeyboardLookPolicy(SdkWalkingPolicy):
+    """Supply the continuous look command and relative IMU heading."""
+
+    def __init__(self, env, model_path: Path):
+        if model_path.suffix != ".onnx":
+            raise ValueError("--birl-look-model expects an exported QMini BIRL look ONNX")
+        super().__init__(env, model_path)
+        metadata = self.session.get_modelmeta().custom_metadata_map
+        if metadata.get("task") != "qmini_birl_look":
+            raise ValueError("--birl-look-model expects an exported QMini BIRL look ONNX")
+        limits = np.array([float(metadata[f"{axis}_limit_deg"]) for axis in ("pitch", "yaw")])
+        rates = np.array([float(metadata[f"{axis}_rate_deg_s"]) for axis in ("pitch", "yaw")])
+        self.command_step = rates * env.step_dt / limits
+        self.command = np.zeros(2)
+        self.sensors = env.qmini_sdk_sensors
+        self.heading_origin = 0.
+        print(f"摆头模型 · {model_path} ({metadata['checkpoint']})", flush=True)
+
+    def reset(self, target: torch.Tensor | None = None) -> None:
+        super().reset(target)
+        self.frequency.fill(0.)
+        self.command.fill(0.)
+        self.heading_origin = euler(self.sensors.quaternion())[0, 2].item()
+
+    def decode_frequency(self, action: np.ndarray) -> np.ndarray:
+        return np.zeros_like(action[:2])
+
+    def observation(self, command: np.ndarray) -> np.ndarray:
+        self.command += np.clip(command - self.command, -self.command_step, self.command_step)
+        # Use the midpoint of each of the training delay ranges.
+        sensed = self.sensors.sample((35, 35, 25))[0].cpu().numpy()
+        heading = self.sensors.sample_heading(35)[0].item()
+        qpos = sensed[5:15]
+        return np.concatenate((
+            self.command, sensed[:2], 0.5 * sensed[2:5], qpos - self.reference,
+            0.1 * sensed[15:], self.target - qpos,
+            [wrap_angle(heading - self.heading_origin), 0., 0., 0., 0., 0.],
+        )).clip(-3., 3.).astype(np.float32)
+
+
 class KeyboardPolicy:
     def __init__(self, wrapper, walk_model: Path, look_model: Path, swing_model: Path, look_cfg, swing_cfg,
-                 *, sdk_gestures: bool = False):
+                 *, sdk_gestures: bool = False, birl_look_model: Path | None = None):
         self.wrapper = wrapper
         self.env = wrapper.unwrapped
         self.robot = self.env.scene["robot"]
@@ -121,8 +168,12 @@ class KeyboardPolicy:
         self.walk = SdkWalkingPolicy(self.env, walk_model)
         self.sdk = {"1": self.walk}
         if sdk_gestures:
+            sdk_look = (
+                BirlKeyboardLookPolicy(self.env, birl_look_model)
+                if birl_look_model is not None else SdkWalkingPolicy(self.env, look_model)
+            )
             self.sdk.update({
-                "2": SdkWalkingPolicy(self.env, look_model),
+                "2": sdk_look,
                 "3": SdkWalkingPolicy(self.env, swing_model),
             })
         else:
@@ -304,9 +355,12 @@ def main():
     parser.add_argument("--walk-model", type=Path, default=WALK_MODEL)
     parser.add_argument("--sdk-gestures", action="store_true", help="Use SDK ONNX policies for all modes.")
     parser.add_argument("--look-model", type=Path)
+    parser.add_argument("--birl-look-model", type=Path, help="Use a BIRL look ONNX in mode 2 with --sdk-gestures.")
     parser.add_argument("--swing-model", type=Path)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    if args.birl_look_model is not None and (not args.sdk_gestures or args.look_model is not None):
+        parser.error("--birl-look-model requires --sdk-gestures and replaces --look-model")
     if not sys.stdin.isatty():
         parser.error("Run this command in an interactive terminal.")
 
@@ -322,6 +376,8 @@ def main():
     cfg.actions["joint_pos"].use_default_offset = False
     cfg.terminations.pop("time_out")
     cfg.rewards.clear()
+    if args.birl_look_model is not None:
+        add_look_imu(cfg)
     look_cfg = load_env_cfg(LOOK_TASK, play=True)
     swing_cfg = load_env_cfg(SWING_TASK, play=True)
     env = ManagerBasedRlEnv(cfg, device=args.device)
@@ -330,7 +386,7 @@ def main():
         look_model = args.look_model or (SDK_LOOK_MODEL if args.sdk_gestures else LOOK_MODEL)
         swing_model = args.swing_model or (SDK_SWING_MODEL if args.sdk_gestures else SWING_MODEL)
         policy = KeyboardPolicy(wrapper, args.walk_model, look_model, swing_model, look_cfg, swing_cfg,
-                                sdk_gestures=args.sdk_gestures)
+                                sdk_gestures=args.sdk_gestures, birl_look_model=args.birl_look_model)
         print("在终端按键，无需回车。Ctrl+C 退出。", flush=True)
         print("1 走路 · W/S 前后、A/D 转向。2 转头 · WASD。3 侧摆 · A 左腿、D 右腿。X 停走或回正", flush=True)
         policy.desktop_keys = DesktopKeys()

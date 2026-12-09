@@ -18,7 +18,9 @@ def test_qmini_model_resolves_joints_and_feet():
         lower, upper = model.joint(name).range
         assert lower <= position <= upper
     for side in ("l", "r"):
-        assert model.geom(f"foot_collision_{side}").type[0] == mujoco.mjtGeom.mjGEOM_BOX
+        foot = model.geom(f"foot_collision_{side}")
+        assert foot.type[0] == mujoco.mjtGeom.mjGEOM_MESH
+        assert model.mesh(int(foot.dataid[0])).name == f"ankle_pitch_{side}_collision"
         assert model.site(f"foot_{side}").bodyid[0] == model.body(f"ankle_pitch_{side}").id
 
 
