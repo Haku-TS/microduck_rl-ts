@@ -17,9 +17,10 @@ from tensordict import TensorDict
 from mjlab_microduck.robot.qmini_constants import QMINI_FOOT_GEOMS, get_qmini_spec
 from mjlab_microduck.tasks import mdp
 from mjlab_microduck.tasks.qmini_birl_terrain import (
-    HEIGHT_SPACING, MAX_TERRAIN_HEIGHT, TERRAIN_TILES, TILE_SAMPLES, TILE_SIZE, make_q2_terrain,
+    HEIGHT_SPACING, TERRAIN_TILES, TILE_SAMPLES, TILE_SIZE, make_q2_terrain,
 )
 from mjlab_microduck.tasks.qmini_velocity_env_cfg import QMiniRlCfg, make_qmini_velocity_env_cfg
+from qmini_training_log import training_log
 from play_qmini_sdk_onnx import CONTROL_DT, JOINT_NAMES, REFERENCE
 
 
@@ -190,7 +191,10 @@ class BirlEnv(RslRlVecEnvWrapper):
             )
             self.terrain_heights = torch.as_tensor(
                 vertices[:, :, :TILE_SAMPLES, :TILE_SAMPLES], device=self.device
-            ) * MAX_TERRAIN_HEIGHT
+            ) * torch.as_tensor(
+                env.sim.mj_model.hfield_size[:, 2].reshape(TERRAIN_TILES, TERRAIN_TILES, 1, 1),
+                device=self.device, dtype=torch.float32,
+            )
         self.action_order = [JOINT_NAMES.index(j) for j in env.action_manager.get_term("joint_pos").target_names]
         self.ref_joint_action = torch.tensor(REFERENCE, dtype=torch.float32, device=self.device)
         self.lower, self.upper = self.data.default_joint_pos_limits[0, self.sensors.order].unbind(-1)
@@ -239,6 +243,19 @@ class BirlEnv(RslRlVecEnvWrapper):
     def read_foot_lin_vel_w(self):
         return self.data.body_com_lin_vel_w[:, self.ankle_ids]
 
+    def sample_ground(self, xy):
+        """Original walking policy uses the lower corner of each grid cell."""
+        edge = TERRAIN_TILES * TILE_SIZE / 2
+        samples = ((xy + edge) / HEIGHT_SPACING).floor().long()
+        sample_count = TERRAIN_TILES * TILE_SAMPLES
+        inside = ((samples >= 0) & (samples < sample_count)).all(dim=-1)
+        x, y = samples.clamp(0, sample_count - 1).unbind(-1)
+        if self.terrain_heights is not None:
+            ground_z = self.terrain_heights[x // TILE_SAMPLES, y // TILE_SAMPLES,
+                                            y % TILE_SAMPLES, x % TILE_SAMPLES]
+            return torch.where(inside, ground_z, 0.)
+        return torch.zeros_like(xy[..., 0])
+
     def update_reward_state(self):
         data = self.data
         command = self.env.command_manager.get_command("twist")
@@ -257,16 +274,8 @@ class BirlEnv(RslRlVecEnvWrapper):
         ankle_pos = data.body_link_pos_w[:, self.ankle_ids]
         foot_pos = ankle_pos.clone()
         foot_pos[..., 2] -= ANKLE_HEIGHT_OFFSET
-        edge = TERRAIN_TILES * TILE_SIZE / 2
-        samples = ((foot_pos[..., :2] + edge) / HEIGHT_SPACING).floor().long()
-        sample_count = TERRAIN_TILES * TILE_SAMPLES
-        inside = ((samples >= 0) & (samples < sample_count)).all(dim=-1)
-        x, y = samples.clamp(0, sample_count - 1).unbind(-1)
-        self.foot_height = foot_pos[..., 2]
-        if self.terrain_heights is not None:
-            ground_z = self.terrain_heights[x // TILE_SAMPLES, y // TILE_SAMPLES,
-                                            y % TILE_SAMPLES, x % TILE_SAMPLES]
-            self.foot_height = self.foot_height - torch.where(inside, ground_z, 0.)
+        self.ground_z = self.sample_ground(foot_pos[..., :2])
+        self.foot_height = foot_pos[..., 2] - self.ground_z
         heading = self.base_euler[:, 2]
         yaw_quat = torch.stack((torch.cos(heading / 2), torch.zeros_like(heading),
                                 torch.zeros_like(heading), torch.sin(heading / 2)), dim=1)
@@ -280,6 +289,9 @@ class BirlEnv(RslRlVecEnvWrapper):
         self.foot_support_mask = self.foot_phase < 1.2 * pi
         self.foot_swing_mask = ~self.foot_support_mask
 
+    def critic_height(self):
+        return self.imu_height
+
     def refresh_observations(self, done):
         self.update_reward_state()
         if self.env.common_step_counter % 200 == 0:
@@ -287,8 +299,7 @@ class BirlEnv(RslRlVecEnvWrapper):
         sensed = self.sensors.sample(self.delays)
         noisy_q = sensed[:, 5:15]
         command = self.commands[:, [0, 2]]
-        phase = torch.cat((self.foot_phase.sin(), self.foot_phase.cos()), dim=1) * self.static_flag
-        frequency = (self.pm_f * 0.3 - 1.) * self.static_flag
+        phase, frequency = self.gait_observations()
         actor = torch.cat((command, sensed[:, :2], 0.5 * sensed[:, 2:5],
                            noisy_q - self.ref_joint_action, 0.1 * sensed[:, 15:],
                            self.current_joint_act - noisy_q, phase, frequency), dim=1).clamp(-3, 3)
@@ -299,7 +310,7 @@ class BirlEnv(RslRlVecEnvWrapper):
             self.joint_pos - self.ref_joint_action, 0.1 * self.joint_vel,
             self.current_joint_act - self.ref_joint_action, self.current_joint_act - noisy_q,
             phase, frequency, motor_output, self.foot_height.clamp(-0.5, 0.5) * 10.,
-            (self.imu_height[:, None] - 0.4) * 10., self.foot_vel.clamp(-8., 8.) * 0.5,
+            (self.critic_height()[:, None] - 0.4) * 10., self.foot_vel.clamp(-8., 8.) * 0.5,
             self.base_acc.clamp(-20., 20.) * 0.2, self.foot_frc.clamp(0., 200.) * 0.01,
             motor_output, sensed[:, :2], 0.5 * sensed[:, 2:5],
             noisy_q - self.ref_joint_action, 0.1 * sensed[:, 15:], self.current_joint_act - noisy_q,
@@ -316,10 +327,17 @@ class BirlEnv(RslRlVecEnvWrapper):
     def action_frequency(self, actions):
         return 2.0 + 1.5 * actions[:, :2]
 
-    def step(self, actions):
-        actions = actions.clamp(-1., 1.)
+    def gait_observations(self):
+        phase = torch.cat((self.foot_phase.sin(), self.foot_phase.cos()), dim=1)
+        return phase * self.static_flag, (self.pm_f * 0.3 - 1.) * self.static_flag
+
+    def advance_gait(self, actions):
         self.pm_f = self.action_frequency(actions)
         self.foot_phase = (self.foot_phase + tau * CONTROL_DT * self.pm_f) % tau
+
+    def step(self, actions):
+        actions = actions.clamp(-1., 1.)
+        self.advance_gait(actions)
         joint_rates = 15. * actions[:, 2:]
         self.current_joint_act = (self.current_joint_act + CONTROL_DT * joint_rates).clamp(self.lower, self.upper)
         self.action_history = self.action_history[1:] + [self.current_joint_act.clone()]
@@ -338,6 +356,11 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output-dir", type=Path, default=Path("logs/rsl_rl/qmini_birl_walk"))
     args = parser.parse_args()
+    with training_log(args.output_dir):
+        train(args)
+
+
+def train(args):
     env = ManagerBasedRlEnv(make_env_cfg(args.num_envs, args.seed), device=args.device)
     try:
         wrapper = BirlEnv(env)

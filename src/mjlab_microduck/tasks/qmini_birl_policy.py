@@ -38,3 +38,33 @@ class TanhMeanGaussianDistribution(GaussianDistribution):
     def set_extra_state(self, state: str) -> None:
         if state != self.get_extra_state():
             raise ValueError(f"Invalid BIRL Gaussian mean type: {state!r}")
+
+
+def mirror_look_actor(actor: torch.Tensor) -> torch.Tensor:
+    """Reflect three SDK frames about the sagittal plane."""
+    frames = actor.reshape(*actor.shape[:-1], 3, 43)
+    mirrored = frames.clone()
+    # Yaw error, roll, gyro x/z reverse. Pitch and gyro y are unchanged.
+    mirrored[..., :7:2] *= -1
+    # Joint positions, velocities and target errors all use mirrored axes.
+    for start in (7, 17, 27):
+        mirrored[..., start:start+5] = -frames[..., start+5:start+10]
+        mirrored[..., start+5:start+10] = -frames[..., start:start+5]
+    # Last six slots are always masked to zero in LookEnv.
+    return mirrored.reshape_as(actor)
+
+
+def look_mirror_batch(env, obs=None, actions=None):
+    """Actor-only mirror loss for rsl_rl. Never augment critic/PPO samples."""
+    from tensordict import TensorDict
+
+    batch = targets = None
+    if obs is not None:
+        actor = obs["actor"]
+        values = torch.cat((actor, mirror_look_actor(actor)), dim=0)
+        batch = TensorDict({"actor": values}, batch_size=values.shape[:-1])
+    if actions is not None:
+        reflected = torch.cat((actions[..., :2].flip(-1), -actions[..., 7:12],
+                               -actions[..., 2:7]), dim=-1)
+        targets = torch.cat((actions, reflected), dim=0)
+    return batch, targets

@@ -20,6 +20,8 @@ MAX_TERRAIN_HEIGHT = 0.04
 class Q2TerrainCfg(SubTerrainCfg):
     """Q2's quantized uniform height grid represented by a MuJoCo heightfield."""
 
+    mixed_stance: bool = False
+
     def function(self, difficulty, spec, rng):
         del difficulty
         width, length = self.size
@@ -31,10 +33,19 @@ class Q2TerrainCfg(SubTerrainCfg):
         grid = np.meshgrid(np.linspace(0., width, TILE_SAMPLES),
                            np.linspace(0., length, TILE_SAMPLES), indexing="ij")
         height = np.rint(RegularGridInterpolator((x, y), samples)(tuple(grid)))
+        vertical_scale = MAX_TERRAIN_HEIGHT
+        if self.mixed_stance:
+            # mjlab generates row-major tiles and distributes environments evenly
+            # across columns. MuJoCo normalizes each field independently.
+            column = len(spec.hfields) % TERRAIN_TILES
+            if column < 14:
+                height.fill(0.)
+            elif column < 18:
+                vertical_scale = 0.01
         # Pad the last sample so collision vertices remain 0.1 m apart.
         vertices = np.pad(height, ((0, 1), (0, 1)), mode="edge")
         field = spec.add_hfield(
-            name=f"q2_height_{len(spec.hfields)}", size=(width / 2, length / 2, MAX_TERRAIN_HEIGHT, 0.05),
+            name=f"q2_height_{len(spec.hfields)}", size=(width / 2, length / 2, vertical_scale, 0.05),
             nrow=vertices.shape[1], ncol=vertices.shape[0], userdata=(vertices.T / 4.).ravel().tolist(),
         )
         geom = spec.body("terrain").add_geom(
@@ -43,7 +54,7 @@ class Q2TerrainCfg(SubTerrainCfg):
             friction=(1., 0.005, 0.0001), rgba=(0.43, 0.46, 0.42, 1.),
         )
         center = height[65:85, 65:85]
-        return TerrainOutput(origin=np.array([width / 2, length / 2, center.max() * 0.01]),
+        return TerrainOutput(origin=np.array([width / 2, length / 2, center.max() * vertical_scale / 4.]),
                              geometries=[TerrainGeometry(geom=geom, hfield=field)])
 
 

@@ -25,3 +25,6 @@ uv run scripts/play_qmini_sdk_onnx.py \
 uv run scripts/play_qmini_birl.py \
   --model "$(printf '%s\n' logs/rsl_rl/qmini_birl_native_diff_seed42/model_*.pt | sort -V | tail -n 1)" \
   --seed 42 --vx 0.25
+
+# 4. V10 最新摆头模型，混合姿态切换与静止保持。去掉 --episode 可看上下左右循环。
+uv run scripts/play_qmini_turn.py --episode
