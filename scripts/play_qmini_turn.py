@@ -77,7 +77,8 @@ class TurnViewer(NativeMujocoViewer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, help="V10 .pt checkpoint (default: latest)")
+    parser.add_argument("--model", type=Path, help=".pt checkpoint (default: latest for selected version)")
+    parser.add_argument("--v11", action="store_true", help="Replay V11 grid episodes on flat ground without pushes.")
     parser.add_argument("--yaw", type=float)
     parser.add_argument("--pitch", type=float)
     parser.add_argument("--episode", action="store_true", help="Watch mixed transitions and static holds.")
@@ -85,12 +86,15 @@ def main():
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--headless-seconds", type=float)
     args = parser.parse_args()
+    if args.v11:
+        args.episode = True
     if args.episode and (args.yaw is not None or args.pitch is not None):
         parser.error("--episode samples its own targets")
-    path = args.model or max((p for p in RUN.glob("model_*.pt") if p.stem[6:].isdigit()
+    run = RUN.parent / "qmini_look_v11" if args.v11 else RUN
+    path = args.model or max((p for p in run.glob("model_*.pt") if p.stem[6:].isdigit()
                               and p.stat().st_size), key=lambda p: int(p.stem[6:]), default=None)
     if not path or not path.is_file():
-        parser.error("No V10 checkpoint found. Specify --model FILE.pt")
+        parser.error(f"No checkpoint found in {run}. Specify --model FILE.pt")
     target = None
     if args.yaw is not None or args.pitch is not None:
         pair = np.array([args.yaw or 0., args.pitch or 0.]) / LIMITS
@@ -98,14 +102,33 @@ def main():
             parser.error("Yaw must be within ±15°, pitch within -25° to +30°")
         target = torch.tensor(pair, device=args.device, dtype=torch.float32)
     print("Loading", path)
-    actor = DeploymentPolicy(load_birl_actor(path)).to(args.device).eval()
-    cfg = make_look_cfg(1, args.seed, random_start=args.episode)
+    if args.v11:
+        from train_qmini_look_v11 import GridEnv, GridPolicy, make_cfg
+
+        class GridPreview(GridEnv):
+            def angles(self):
+                return TurnEnv.angles(self)
+
+            def apply_push(self):
+                pass
+
+        cfg = make_cfg(1, args.seed)
+        adapter = GridPolicy
+    else:
+        cfg = make_look_cfg(1, args.seed, random_start=args.episode)
+        adapter = DeploymentPolicy
+    actor = adapter(load_birl_actor(path)).to(args.device).eval()
     cfg.commands["twist"].debug_vis = False
     cfg.scene.terrain.terrain_type = "plane"
     cfg.scene.terrain.terrain_generator = None
     env = ManagerBasedRlEnv(cfg, device=args.device)
     try:
-        wrapper = TurnEnv(env, target, episode=args.episode)
+        if args.v11:
+            wrapper = GridPreview(env)
+            # Start in the transition stage. Disable pushes for the entire preview.
+            env.common_step_counter = env.grid_steps // 5
+        else:
+            wrapper = TurnEnv(env, target, episode=args.episode)
         obs, _ = wrapper.reset()
 
         @torch.no_grad()

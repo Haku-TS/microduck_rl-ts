@@ -21,6 +21,7 @@ class Q2TerrainCfg(SubTerrainCfg):
     """Q2's quantized uniform height grid represented by a MuJoCo heightfield."""
 
     mixed_stance: bool = False
+    grid_stance: bool = False
 
     def function(self, difficulty, spec, rng):
         del difficulty
@@ -34,7 +35,18 @@ class Q2TerrainCfg(SubTerrainCfg):
                            np.linspace(0., length, TILE_SAMPLES), indexing="ij")
         height = np.rint(RegularGridInterpolator((x, y), samples)(tuple(grid)))
         vertical_scale = MAX_TERRAIN_HEIGHT
-        if self.mixed_stance:
+        if self.grid_stance:
+            column = len(spec.hfields) % TERRAIN_TILES
+            if column < 12:
+                height.fill(0.)
+            elif column < 18:
+                vertical_scale = .01
+            else:
+                # Opposite 2 degree grades within the central 2 m of the tile.
+                vertical_scale = 2 * np.tan(np.deg2rad(2.))
+                ramp = ((np.arange(TILE_SAMPLES) - TILE_SAMPLES // 2) * HEIGHT_SPACING)
+                height[:] = 2 + (1 if column == 18 else -1) * 2 * ramp.clip(-1, 1)[:, None]
+        elif self.mixed_stance:
             # mjlab generates row-major tiles and distributes environments evenly
             # across columns. MuJoCo normalizes each field independently.
             column = len(spec.hfields) % TERRAIN_TILES

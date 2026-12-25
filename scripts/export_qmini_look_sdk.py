@@ -1,4 +1,4 @@
-"""Export V10 for the unmodified RoboTamerSdk4Qmini walking controller."""
+"""Export QMini V10 for the walking SDK or V11 for the LookPlanner SDK."""
 import argparse
 import hashlib
 import io
@@ -53,11 +53,32 @@ class SdkLook(torch.nn.Module):
         return self.policy(torch.cat((commands, f[..., 2:]), -1)).clamp(-1, 1)
 
 
+class SdkGrid(torch.nn.Module):
+    """SDK supplies per-frame plans. Rebuild yaw feedback from encoder positions."""
+    def __init__(self, actor):
+        super().__init__()
+        self.actor = actor
+
+    def frames(self, obs):
+        f = obs.reshape(1, 3, 43)
+        delta = f[..., 37] * YAW_LIMIT + ankle_heading(f)
+        yaw = torch.atan2(delta.sin(), delta.cos()) / YAW_LIMIT
+        pitch = (f[..., 38] * YAW_LIMIT + f[..., 3]) / PITCH_LIMIT
+        errors = torch.stack((yaw, pitch), -1).clamp(-3, 3)
+        return torch.cat((errors, f[..., 2:]), -1)
+
+    def forward(self, obs):
+        action = self.actor(self.frames(obs).flatten(1))
+        return torch.cat((torch.zeros_like(action[:, :2]), action[:, 2:]), 1).clamp(-1, 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--v11", action="store_true")
     args = parser.parse_args()
-    policy = SdkLook(load_birl_actor(args.checkpoint)).eval()
+    actor = load_birl_actor(args.checkpoint)
+    policy = (SdkGrid(actor) if args.v11 else SdkLook(actor)).eval()
     path = args.checkpoint.parent / "sdk" / "policy.onnx"
     path.parent.mkdir(exist_ok=True)
     buffer = io.BytesIO()
@@ -69,9 +90,10 @@ def main():
     for a, b in zip((model.graph.input, model.graph.output), (walk.graph.input, walk.graph.output)):
         assert len(a) == len(b) == 1 and a[0].name == b[0].name and a[0].type == b[0].type
     onnx.helper.set_model_props(model, {
-        "task": "qmini_birl_look_v10_sdk", "checkpoint": args.checkpoint.name,
+        "task": "qmini_look_v11_sdk" if args.v11 else "qmini_birl_look_v10_sdk", "checkpoint": args.checkpoint.name,
         "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
-        "command": "SDK vx [-0.3,0.5] -> pitch up [+30,-25] deg, yr [-1,1] -> yaw left [-15,15] deg",
+        "command": ("Requires LookPlanner SDK; slots 37:43 angle, rate, target in units of 15 deg"
+                    if args.v11 else "SDK vx [-0.3,0.5] -> pitch up [+30,-25] deg, yr [-1,1] -> yaw left [-15,15] deg"),
     })
     onnx.checker.check_model(model, full_check=True)
     session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])

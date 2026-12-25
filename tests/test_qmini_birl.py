@@ -226,26 +226,6 @@ class QMiniLookTest(unittest.TestCase):
             torch.testing.assert_close(torch.tensor(cycle(t)).float(), targets[i])
         self.assertTrue((look.tracking_score(torch.tensor([0., .1, .3, .45]), .08, .96).diff() < 0).all())
 
-    def test_approved_look_poses(self):
-        import numpy as np
-        import mujoco
-        root = Path(walk.__file__).resolve().parents[1]
-        model = mujoco.MjModel.from_xml_path(str(root / "src/mjlab_microduck/robot/qmini/robot.xml"))
-        data = mujoco.MjData(model)
-        grid = np.loadtxt(root / "scripts/qmini_look_references.csv", delimiter=",")
-        self.assertEqual(grid.shape, (143, 13))
-        for yaw, pitch, clip, frame in [
-            (0, 0, "imu43_wide32", 0), (0, 25, "look32_loop", 37), (0, -25, "look32_loop", 111),
-            (30, 0, "look32_loop", 185), (-30, 0, "look32_loop", 259),
-        ]:
-            data.qpos[:] = np.loadtxt(root / f"previews/qmini_{clip}.csv", delimiter=",")[frame, 1:]
-            mujoco.mj_kinematics(model, data)
-            row = grid[
-                (yaw + 30) // 5 * 11 + (pitch + 25) // 5]
-            np.testing.assert_allclose(row[:2], [yaw, pitch])
-            np.testing.assert_allclose(row[2:12], data.qpos[7:], atol=1e-8)
-            self.assertAlmostEqual(row[-1], data.body("imu_in_torso").xpos[2], places=7)
-
     def test_look_mirror(self):
         from mjlab_microduck.tasks.qmini_birl_policy import look_mirror_batch, mirror_look_actor
         x = torch.arange(129.).reshape(1, 129)

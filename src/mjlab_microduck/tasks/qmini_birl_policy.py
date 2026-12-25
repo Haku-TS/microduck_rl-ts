@@ -50,7 +50,8 @@ def mirror_look_actor(actor: torch.Tensor) -> torch.Tensor:
     for start in (7, 17, 27):
         mirrored[..., start:start+5] = -frames[..., start+5:start+10]
         mirrored[..., start+5:start+10] = -frames[..., start:start+5]
-    # Last six slots are always masked to zero in LookEnv.
+    # V11 planned yaw, yaw rate and target yaw. V10 leaves these zero.
+    mirrored[..., 37:43:2] *= -1
     return mirrored.reshape_as(actor)
 
 

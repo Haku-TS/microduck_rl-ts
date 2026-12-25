@@ -160,7 +160,7 @@ def spawn_sites(env, soles):
     return best[inverse], heights
 
 
-def reset_stance(env, env_ids, random_start=True):
+def reset_stance(env, env_ids, random_start=True, *, sampler=None):
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, device=env.device)
     if not hasattr(env, "look_spawn"):
@@ -172,7 +172,7 @@ def reset_stance(env, env_ids, random_start=True):
         env.look_end = torch.zeros_like(env.look_start)
         env.look_hold = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     poses, soles, sites, heights = env.look_spawn
-    idx, start, end, hold = sample_episode(len(env_ids), env.device, random_start)
+    idx, start, end, hold = (sampler or sample_episode)(len(env_ids), env.device, random_start)
     env.look_start[env_ids] = start
     env.look_end[env_ids] = end
     env.look_hold[env_ids] = hold
@@ -486,6 +486,9 @@ class LookEnv(BirlEnv):
         potential = (-(distance / 0.13).square()).exp() * contact.any(dim=1)
         return potential, contact, force, centers, load
 
+    def settled_fraction(self):
+        return ((self.goal_age - TRANSITION_SECONDS) / .5).clamp(0., 1.)
+
     def measure_reward(self):
         potential, contact, force, centers, load = self.support_state()
         attitude = euler(self.sensors.quaternion())
@@ -522,7 +525,7 @@ class LookEnv(BirlEnv):
         pivot = wrap(heading - self.initial_heading)
         # Penalize splay and collective rotation independently, once each.
         heading_loss = heading_cost(toe_error) + heading_cost(pivot[:, None])
-        settled = ((self.goal_age - TRANSITION_SECONDS) / .5).clamp(0., 1.)
+        settled = self.settled_fraction()
         ref = reference_at(self.references, self.goal)
         # Damp torso motion assuming planted feet. A foot pivot must not raise the target rate.
         yaw_rate = self.goal_rate[:, 0] * YAW_LIMIT
@@ -604,13 +607,13 @@ class DeploymentPolicy(torch.nn.Module):
         return torch.cat((torch.zeros_like(action[:, :2]), action[:, 2:]), dim=1)
 
 
-def export_policy(runner, output_dir):
-    policy = DeploymentPolicy(runner.alg.get_policy().as_onnx(verbose=False)).cpu().eval()
+def export_policy(runner, output_dir, *, adapter=DeploymentPolicy, metadata=None):
+    policy = adapter(runner.alg.get_policy().as_onnx(verbose=False)).cpu().eval()
     path = output_dir / "policy.onnx"
     torch.onnx.export(policy, torch.zeros(1, 129), str(path), opset_version=18,
                       input_names=["input"], output_names=["output"], dynamo=False)
     model = onnx.load(path)
-    onnx.helper.set_model_props(model, {
+    onnx.helper.set_model_props(model, metadata or {
         "task": "qmini_birl_look", "look_version": "V10", "pitch_range_deg": "-25,30",
         "command_slots": "0=wrapped yaw error / 15deg, 1=pitch-up error / 30deg",
         "yaw_reference": "wrap(torso yaw - circular mean of current left/right ankle yaw), sampled together",
@@ -633,10 +636,10 @@ def main():
         train(args)
 
 
-def train(args):
-    env = ManagerBasedRlEnv(make_look_cfg(args.num_envs, args.seed), device=args.device)
+def train(args, *, make_cfg=make_look_cfg, wrapper_type=LookEnv, export=export_policy):
+    env = ManagerBasedRlEnv(make_cfg(args.num_envs, args.seed), device=args.device)
     try:
-        wrapper = LookEnv(env)
+        wrapper = wrapper_type(env)
         cfg = asdict(QMiniRlCfg)
         cfg.update(seed=args.seed, logger="tensorboard", num_steps_per_env=24,
                    upload_model=False, save_interval=200, run_name=args.output_dir.name)
@@ -656,7 +659,7 @@ def train(args):
         )
         runner = MjlabOnPolicyRunner(wrapper, cfg, log_dir=str(args.output_dir), device=args.device)
         runner.learn(num_learning_iterations=args.iterations)
-        export_policy(runner, args.output_dir)
+        export(runner, args.output_dir)
     finally:
         env.close()
 
